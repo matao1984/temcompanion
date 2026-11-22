@@ -9,7 +9,9 @@ nav:
   - User Guide: User Guide.md
   - Cite TemCompanion: cite.md
   - About: about.md
-theme: mkdocs
+theme:
+  name: mkdocs
+  custom_dir: overrides
 
 extra_css:
   - css/extra.css

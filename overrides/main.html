@@ -1,0 +1,8 @@
+{% extends "base.html" %}
+
+{% block extrahead %}
+  {{ super() }}
+  {% if page and page.is_homepage %}
+    <meta name="google-site-verification" content="Z56F9aIZyU-gZuUzY_9mr73Mi2d6p9FZFF6m-8ul90k" />
+  {% endif %}
+{% endblock %}

@@ -24,6 +24,8 @@ The ``pip`` should prepare all the dependencies and install the tool automatical
 ## 2. Usage
 For the stand alone bundles, run the executable to start the GUI. For python installation, run ``temcom`` from your activated environment to launch the GUI. Use **Open Images** for conventional TEM image/stack workflows or **Open 4D-STEM** for diffraction datacubes, then perform processing and analysis from each preview window and export results in the desired format. For step-by-step instructions and detailed feature explanations, see the [User Guide](src/TemCompanion/docs/User%20Guide.md).
 
+The in-app User Guide and its equations work offline. Links to external websites open in your default browser and require a connection.
+
 **Important Note for lazy processing for 4D-STEM data**
 
 From v1.4.1, all processing for 4D-STEM data has changed to lazy operations by default using dask arrays. This is to accomodate loading large datasets and relax the requirement of available RAM. The data will not be loaded into RAM; Instead, it will be kept in the hard drive with a memory map. For devices with fast hard drive, e.g., SSDs, the overhead for data i/o is neglegeable. The live view of diffraction patterns and virtual image are almost instant. However, the latency can be significantly noticeable for devices with mechanical hard disks, limited by their reading speed. The lazy operation can be disabled by modifying the ``default_config.json``:

@@ -13,6 +13,7 @@ requires-python = ">=3.8, <3.13"
 dependencies = [
     'rosettasciio[all]>=0.13.0',
     'pyqt5>=5.15',
+    'pyqtwebengine>=5.15,<5.16',
     'pyqtgraph>=0.14.0',
     'scikit-image>=0.25',
     'scipy>=1.16',
@@ -20,6 +21,7 @@ dependencies = [
     'numba>=0.62',
     'pillow>=12',
     'markdown>=3.3',
+    'pymdown-extensions>=9',
     'dask<=2024.1.1'
 ]
 
@@ -38,7 +40,11 @@ include-package-data = true
     "icons/*.ico",
     "colormap.pkl",
     "default_config.json",
-    "docs/*.md"
+    "docs/*.md",
+    "docs/js/mathjax.js",
+    "docs/js/mathjax/LICENSE",
+    "docs/js/mathjax/tex-svg.js",
+    "docs/js/mathjax/input/tex/extensions/physics.js"
 ]
 
 [tool.ruff.lint]

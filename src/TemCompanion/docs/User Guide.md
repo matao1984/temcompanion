@@ -150,72 +150,183 @@ Note that the saving function only saves the displayed image. If working on an i
 
 ### 4.1 Basic functions
 
-- Save as:
+#### Save as:
 
 Calls a window to save the **Current** display into supported formats. To save the entire stack, use the save functions in the stack menu.
 
-- Copy image to clipboard:
+#### Copy image to clipboard:
 
 Take a snapshot of the **current** display to the clipboard. The snapshot can be pasted system-wide into PowerPoint, Word, etc. The output resolution follows the **current display resolution**.
 
-- Image settings:
+#### Image settings:
 
 Adjust display settings for images or stacks. Available options include histogram stretching, gamma correction, colormap selection, colorbar, scalebar, and scalebar style/location.
 
-- Crop:
+#### Crop:
 
 Crop the image by dragging a box. Alternatively, "Manual input" button allows to define the exact cropping range.
 
-- Rotate:
+#### Rotate:
 
 Rotate the image by aligning the line ROI to horizontal. "Manual rotate" button opens a dialog to take an angle in degree. A positive angle will rotate the image counterclockwise; a negative angle will rotate clockwise. The rotated image will be padded with 0 and no cropping is performed.
 
-- Flip:
+#### Flip:
 
 Flip the current image either horizontally or vertically.
 
-- Resampling:
+#### Resampling:
 
 Resample the image by a given factor. e.g., A factor of 2 will upsample a 1024x1024 image to 2048x2048; and a factor of 0.5 will downsample it to 512x512.
 
-- Simple math:
+#### Simple math:
 
 Perform simple math on two opened images. Supported operations are: addition, subtraction, multiplication, division, and inversion. If inversion is selected, only the signal 1 will be processed and the signal 2 will be ignored.
 
 
 
 ### 4.2 Analysis functions
-- Set scale:
+
+#### Set scale:
 
 Redefine the pixel calibration. The acceptable units for real space images are: m, cm, mm, um, μm, nm, pm. The units for reciprocal space images are 1/(real space unit).
 
-- Measure:
+#### Measure:
 
 Draw a line ROI on the image to measure the distance and angle. The distance will be calculated with the pixel calibration. The angle is between the line and the horizontal direction. The line position and length can be changed by dragging the end points. The start point and the end point are in yellow and blue, respectively.
 
-- Measure angle:
+#### Measure angle:
 
 Measure the angle from 3 points on the image. The angle measurement ROI can be dragged and resized freely.
 
-- Measure diffraction/FFT:
+#### Measure diffraction/FFT:
 
 This function allows the quick measurement of diffraction/FFT spots by dragging the circle ROI. The peak position will be fitted with a center-of-mass (CoM) function within the circle. Then its calibrated distance to the center will be calculated and converted back to the real space distance. The diameter of the circle can be changed by dragging the resize handle.
 
 To measure the diffraction patterns correctly, the center of the diffraction patterns needs to be defined. This can be done by clicking the "Define Center" or "Define Center with Two Points" button. The former allows to drag the circle ROI on the center spot of the diffraction pattern and then fit a CoM to define the center. The latter accepts two symmetric spots selected by the circle ROIs. The mid point of the two spots will be defined as the center.
 
-- Line profile:
+#### Line profile:
 
 Draw a line ROI on the image, and the intensity profile along the line will be extracted and plotted. The line position and length can be changed by dragging the end points. The start point and the end point are in yellow and blue, respectively. The width of the line can be changed by dragging the side handle, or clicking the "+" or "-" keys.
 
-- Radial integration:
+#### Radial integration:
 
 Extract a radial integration profile from a center that can be defined by the circle ROI. Similar to the "Define Center" function, the center spot will be fitted with a CoM function with the circle ROI, whose diameter can be changed by dragging the side handle. This function can be useful for measuring complicated diffraction patterns for polycrystalline materials.
 
-- Geometric phase analysis (GPA)
+#### Geometric phase analysis (GPA)
 
-Geometric phase analysis (GPA) is a robust technique for calculating strain maps from high-resolution images by analyzing local phase changes that provide information about the local displacements of atomic planes. TemCompanion implements two algorithms to extract the geometric phase terms from a high-resolution TEM image: standard GPA, by Hÿtch et al [1], and adaptive GPA, by de Jong et al [2] that employs a windowed Fourier ridge method [3]. The algorithm selection can be made in the setting dialog by clicking the settings button. The standard GPA is chosen by default, which runs fast and often gives reasonable enough results. The adaptive GPA runs slow, but can give smoother strain maps.
+Geometric phase analysis (GPA) is a robust technique for calculating strain maps from high-resolution images by analyzing local phase changes that provide information about the local displacements of atomic planes. TemCompanion implements two algorithms to extract the geometric phase terms from a high-resolution TEM image: standard GPA, by Hÿtch et al [[1]](#gpa-ref-1), and adaptive GPA, by de Jong et al [[2]](#gpa-ref-2) that employs a windowed Fourier ridge method [[3]](#gpa-ref-3). The algorithm selection can be made in the setting dialog by clicking the settings button. The standard GPA is chosen by default, which runs fast and often gives reasonable enough results. The adaptive GPA runs slow, but can give smoother strain maps.
 
-Running GPA starts with selecting reference g vectors from the FFT using the circle ROIs. By default the full image area is used to compute the reference FFT. If using a specific area as reference is desired, adjust the rectangle selector in the HRTEM image. At least two non-collinear g vectors are needed to generate strain maps, using the method described in [1]. The "Refine mask" button can be used to refine the g vector positions using a CoM function. Users can add more g vectors by clicking "Add mask" button in the toolbar. When more than two g vectors are selected, the strain maps are calculated with the least square fit using the method described here [4].
+__Theory__
+
+Geometric phase analysis (GPA) on HRTEM images is based on the concept that the local lattice displacement field $\vb*{u(r)}$ is directly correlated with the phase component of Fourier elements from lattice vectors $\vb*{g}$. By extracting the geometric phase images from at least two lattice vectors, the displacement field can be calculated as:
+
+$$
+\mqty(u_x \\ u_y) = -\dfrac{1}{2\pi}\mqty(g_{1x} & g_{1y} \\ g_{2x} & g_{2y})^{-1}\mqty(P_{g1} \\ P_{g2})
+$$
+
+where $P_{g1}, P_{g2}$ are the phase components from the lattice vector $\vb*{g_1}, \vb*{g_2}$. Then the strain matrix can be calculated as:
+
+$$
+\varepsilon = \mqty(\varepsilon_{xx} & \varepsilon_{xy} \\ \varepsilon_{yx} & \varepsilon_{yy}) = \mqty(\pdv{u_x}{x} & \pdv{u_x}{y} \\ \pdv{u_y}{x} & \pdv{u_y}{y})
+$$
+
+Combining the displacement and strain equations, we get:
+
+$$
+\varepsilon = \mqty(\varepsilon_{xx} & \varepsilon_{xy} \\ \varepsilon_{yx} & \varepsilon_{yy}) = -\dfrac{1}{2\pi}\mqty(g_{1x} & g_{1y} \\ g_{2x} & g_{2y})^{-1}\mqty(\pdv{P_{g1}}{x} & \pdv{P_{g1}}{y} \\ \pdv{P_{g2}}{x} & \pdv{P_{g2}}{y})
+$$
+
+The shear strain $\gamma$ and the rotation $\omega$ can be calculated as:
+
+$$
+\gamma = \frac{1}{2}(\varepsilon_{xy} + \varepsilon_{yx})
+$$
+
+$$
+\omega = \frac{1}{2}(\varepsilon_{xy} - \varepsilon_{yx})
+$$
+
+The standard GPA extracts the phase images by centring a small mask around a strong reﬂection in the fast Fourier transform (FFT) of a lattice image and performing an inverse fast Fourier transform (iFFT). To smooth out the iFFT images and avoid the edge effect, the mask function $\tilde{M}$ is defined as:
+
+$$
+\tilde{M}(\vb{r}) =
+\begin{cases}
+0 & \text{if } \abs{\vb*{k_r}} > R,\\
+1 & \text{if } \abs{\vb*{k_r}} < R - nR,\\
+0.5[1 + \cos(\pi{\vb*{k_r}})] & \text{if } nR \leq \abs{\vb*{k_r}} \leq R.
+\end{cases}
+$$
+
+where $\vb*{k_r}$ denotes the reciprocal vector from $\vb*{g}$ pointing out, $R$ is the radius of the mask, and $n$ is the edge smooth factor. The resulting Fourier filtered image is described as:
+
+$$
+H_g(\vb*{r}) = A_g(\vb*{r})\exp\{2{\pi}i\vb*{g}\cdot\vb*{r} + iP_g(\vb*{r})\}
+$$
+
+where $A_g$ is the amplitude. The phase then is retrieved as:
+
+$$
+P_g(\vb*{r}) = \text{Phase}[H_g(\vb*{r})] - 2{\pi}\vb*{g}\cdot\vb*{r}
+$$
+
+The adaptive GPA algorithm utilizes the windowed Fourier transform (WFT) and windowed Fourier ridge (WFR) techniques to retrieve the phase $P_g$ from the lattice image. WFT on an image $I(x, y)$ around the $\vb*{g}$ at $(u, v)$ is defined as:
+
+$$
+SI(u, v, \xi, \eta) = \int_{-\infty}^{\infty}\int_{-\infty}^{\infty}I(x, y)g^{*}_{u,v,\xi\eta}(x, y)dxdy
+$$
+
+A Gaussian window is used in TemCompanion, given by:
+
+$$
+g(k_x, k_y) = \frac{1}{\sigma\sqrt{\pi}}\exp{\frac{-(x-k_x)^2-(y-k_y)^2}{2\sigma^2}}
+$$
+
+The Gaussian $\sigma$ can be defined in the GPA settings. WFR is performed by iterating the pixel around $(u, v)$ and find the the $(\xi, \eta)$ that gives the highest value of $\abs{SI(u, v, \xi, \eta)}$ which is referred to as a ridge.
+
+$$
+[w_x(u,v), w_y(u,v)] = \text{arg} \underset{\xi,\eta}{\text{max}}\abs{SI(u,v,\xi,\eta)}
+$$
+
+Then the phase is given by:
+
+$$
+P(u, v) = \text{Phase}\{SI[u,v,w_x(u,v),w_y(u,v)]\} + w_x(u,v) + w_y(u,v)
+$$
+
+Since this process iterates through all the pixels inside the window, it is computationally intensive. In TemCompanion, the window size and the step for the iteration can be defined in the GPA settings.
+
+The geometric phase obtained from both the standard and adaptive GPA algorithms is normalized into $-\pi$ to $\pi$ with discontinuity, i.e., there are abrupt changes from $\pi$ to $-\pi$ where the displacement field should be smooth and continuous. This is called ``wrapped'' phase, due to the periodic nature of the inverse trigonometric functions used to calculate the phase values. Phase jumps (e.g., $\pi$ to $-\pi$) introduce discontinuities in derivatives, creating unrealistic strain artifacts. To solve this problem without diving in complicated phase unwrapping algorithms, TemCompanion calculates the phase derivatives by creating the complex exponential equations following Hÿtch et al.:
+
+$$
+\pdv{x}\exp{iP_g(\vb*{r})} = \mathfrak{Im}[\exp{iP_g(\vb*{r})}\pdv{x}\exp{iP_g(\vb*{r})}]
+$$
+
+The $\mathfrak{Im}$ denotes the imaginary part.
+While the complete strain maps can be generated from two lattice vectors, it is possible to use three primary vectors on some high-symmetric zone axes. It will be demonstrated later that using three vectors may help ``averaging'' out the directional artifacts made by iFFT. If we rewrite the displacement equation in a more general and vectorial form:
+
+$$
+\vb*{u(r)} = -\frac{1}{2\pi}\vb*{g}^{-1}\cdot P_{\vb*{r}}
+$$
+
+Left-multiply $\vb*{g}$ on both sides, we get:
+
+$$
+\vb*{g}\cdot\vb*{u(r)}=-\frac{1}{2\pi}P_{\vb*{r}}
+$$
+
+$$
+\vb*{g}\cdot\frac{d\vb*{u(r)}}{d\vb*{r}}=-\frac{1}{2\pi}\cdot\frac{dP_{\vb*{r}}}{d\vb*{r}}
+$$
+
+Therefore, for each $\vb*{g}$ we can write down this linear equation:
+
+$$
+\mqty(g_{ix} \\ g_{iy})\mqty(\varepsilon_{xx} & \varepsilon_{xy} \\ \varepsilon_{yx} & \varepsilon_{yy}) = \mqty(\pdv{P_i}{x} \\ \pdv{P_i}{y})
+$$
+
+We can solve this linear equation with multiple $\vb*{g}$ vectors using the least square. In TemCompanion, when more than two $\vb*{g}$ vectors are selected, the program calls the `numpy.linalg.lstsq` module to solve the strain tensors. Note that we need at least two $\vb*{g}$ here, otherwise the system is underdetermined. On the other hand, if we do not consider the quasi-crystal systems, there can only be up to *three* independent primary $\vb*{g}$ vectors. The rest of them are the equivalent spots that will give the same results. In TemCompanion, the number of $\vb*{g}$ vectors used for GPA can be adjusted by clicking the "Add mask" and "Remove mask" buttons.
+
+Running GPA starts with selecting reference g vectors from the FFT using the circle ROIs. By default the full image area is used to compute the reference FFT. If using a specific area as reference is desired, adjust the rectangle selector in the HRTEM image. At least two non-collinear g vectors are needed to generate strain maps, using the method described in [[1]](#gpa-ref-1). The "Refine mask" button can be used to refine the g vector positions using a CoM function. Users can add more g vectors by clicking "Add mask" button in the toolbar. When more than two g vectors are selected, the strain maps are calculated with the least square fit using the method described here [[4]](#gpa-ref-4).
 
 Explanation of GPA parameters:
 
@@ -237,47 +348,95 @@ Defines the display range for the strain maps. These can be adjusted later in th
 
 Reference:
 
-[1] M.J. Hÿtch, E. Snoeck, R. Kilaas. Ultramicroscopy, 74 (3) (1998), 131-146, [10.1016/S0304-3991(98)00035-7](https://doi.org/10.1016/S0304-3991(98)00035-7)
+<a id="gpa-ref-1"></a>[1] M.J. Hÿtch, E. Snoeck, R. Kilaas. Ultramicroscopy, 74 (3) (1998), 131-146, [10.1016/S0304-3991(98)00035-7](https://doi.org/10.1016/S0304-3991(98)00035-7)
 
-[2] T.A. de Jong, T. Benschop, X. Chen, E.E. Krasovskii, M.J.A. de Dood, R.M. Tromp, et al.
+<a id="gpa-ref-2"></a>[2] T.A. de Jong, T. Benschop, X. Chen, E.E. Krasovskii, M.J.A. de Dood, R.M. Tromp, et al.
 Nat Commun, 13 (1) (2022), 70, [10.1038/s41467-021-27646-1](https://doi.org/10.1038/s41467-021-27646-1)
 
-[3] K. Qian, Opt Lasers Eng, 45 (2) (2007), 304-317, [10.1016/j.optlaseng.2005.10.012](https://doi.org/10.1016/j.optlaseng.2005.10.012)
+<a id="gpa-ref-3"></a>[3] K. Qian, Opt Lasers Eng, 45 (2) (2007), 304-317, [10.1016/j.optlaseng.2005.10.012](https://doi.org/10.1016/j.optlaseng.2005.10.012)
 
-[4] Tao Ma, SoftwareX, 31 (2025) 102212. [10.1016/j.softx.2025.102212](https://doi.org/10.1016/j.softx.2025.102212)
+<a id="gpa-ref-4"></a>[4] Tao Ma, SoftwareX, 31 (2025) 102212. [10.1016/j.softx.2025.102212](https://doi.org/10.1016/j.softx.2025.102212)
 
-- Reconstruct DPC
+#### Reconstruct DPC
 
-The differential phase contrast (DPC) STEM technique, using a segmented detector, provides a practical way to retrieve the phase shift of the exit electron wave caused by a thin specimen. TemCompanion can reconstruct iDPC and dDPC images from either four quadrant images or two images of DPCx (A - C) and DPCy (B - D), using the method described by I. Lazic [1]. In practice, DPC signals often include a rotation offset relative to image coordinates. This rotation angle is needed to align DPC components correctly before reconstruction. The value is often pre-calibrated by the microscope vendor. If the angle is unknown, TemCompanion provides two estimation methods: minimum curl and maximum contrast. The minimum-curl method finds the angle that minimizes curl of the DPC vector field (assuming a conservative field). The maximum-contrast method computes iDPC images over 0-360 degrees and selects the angle that yields highest contrast. Because contrast also inverts at 180 degrees, this method generally returns two candidate angles. In addition, applying a high-pass filter to reconstructed iDPC is often useful to suppress unrealistic low-frequency background variation. By default, the high-pass cutoff is 0.02, meaning the central 2% portion in Fourier space is filtered.
+The differential phase contrast (DPC) STEM technique, using a segmented detector, provides a practical way to retrieve the phase shift of the exit electron wave caused by a thin specimen. TemCompanion can reconstruct iDPC and dDPC images from either four quadrant images or two images of DPCx (A - C) and DPCy (B - D), using the method described by I. Lazic [[1]](#dpc-ref-1).
+
+Given a properly acquired DPC dataset from quadrant detectors, the vectorial DPC signals can be calculated with the four quadrant images and the scan rotation offset $\theta$:
+
+$$
+\vb*{I}_{DPC} = \mqty(DPC_x \\ DPC_y) = \mqty(\cos{\theta} & -\sin{\theta} \\ \sin{\theta} & \cos{\theta})\mqty(I_A - I_C \\ I_B - I_D)
+$$
+
+The integration of the DPC signals is done in the Fourier domain as:
+
+$$
+\vb*{I}_{iDPC} = \mathcal{F}^{-1}\qty{\dfrac{\vb*{k}\cdot\mathcal{F}\qty{\vb*{I}_{DPC}}}{2{\pi}i\vb*{k}^2}} = \dfrac{k_x\cdot\mathcal{F}\qty{I_{DPCx}}+k_y\cdot\mathcal{F}\qty{I_{DPCy}}}{2{\pi}i\vb*{k}^2}
+$$
+
+The differentiated DPC image is calculated by taking the Laplacian of the vectorial DPC signals, given by:
+
+$$
+\vb*{I}_{dDPC} = \nabla\vb*{I}_{DPC}=\pdv{I_{DPCx}}{x} + \pdv{I_{DPCy}}{y}
+$$
+
+The reconstructed iDPC image needs to be properly filtered to remove the background contrast variation. In TemCompanion, a high pass filter is designed for this purpose, which can be found in the DPC reconstruction dialog as ``High pass cutoff for iDPC''. The parameter takes a number between 0-1, representing the ratio in the frequency space below which it is cut off.
+
+The rotation offset $\theta$ is a system scan rotation preset that can vary across different TEMs and operational modes (e.g., low magnification, $\mu$P mode, different kVs, etc.). The most straightforward way to determine the $\theta$ value is by capturing a scanning image of the quadrant detector in DPC mode with the diffraction mode off, e.g., the actual probe instead of the Ronchigram appears on the viewing screen. The directions of the raw DPC signals can be inferred from the images of the quadrant detectors. Image reconstruction should occur in the image coordinates, with x representing horizontal and y representing vertical directions. The offset angle between the raw DPC signals and the image coordinates is the scan rotation offset $\theta$, measured in a positive clockwise direction.
+
+The rotation angle is often pre-calibrated by the microscope vendor. If the angle is unknown, TemCompanion provides two estimation methods: minimum curl and maximum contrast. The minimum-curl method finds the angle that minimizes curl of the DPC vector field (assuming a conservative field). The maximum-contrast method computes iDPC images over 0-360 degrees and selects the angle that yields highest contrast. Because contrast also inverts at 180 degrees, this method generally returns two candidate angles.
 
 Reconstruct DPC function also accepts image stacks. In this case, the reconstruction is performed for each frame. An advanced use case is to combine it with the stack alignment and integration function. This allows for the creation of fast-scanned, drift-corrected iDPC and dDPC images, which is currently not available in Velox.
 
-Reference
+Reference:
 
-[1] I. Lazić, E.G.T. Bosch, S. Lazar, Ultramicroscopy, 160 (2016), 265-280, [10.1016/j.ultramic.2015.10.011](https://doi.org/10.1016/j.ultramic.2015.10.011)
+<a id="dpc-ref-1"></a>[1] I. Lazić, E.G.T. Bosch, S. Lazar, Ultramicroscopy, 160 (2016), 265-280, [10.1016/j.ultramic.2015.10.011](https://doi.org/10.1016/j.ultramic.2015.10.011)
 
 
 
 ### 4.3 Fast Fourier transforms
-- FFT:
+#### FFT:
 
 Perform FFT on the current image and display in a separate window. If the image is non square, it is first padded to square with 0, from which the FFT is computed.
 
-- Windowed FFT:
+#### Windowed FFT:
 
 Apply a Hann window before computing the FFT to remove the edge effect.
 
-- Live FFT:
+#### Live FFT:
 
 Compute FFT from a selected square box on the image. The box ROI can be dragged and resized and the FFT will update automatically. The ROI is limited to square shape.
 
-- Mask and iFFT (only available on FFT):
+#### Mask and iFFT (only available on FFT):
 
 Apply one or a few pairs of circular masks on the FFT spots and compute inverse FFT. More masks can be added with the "Add" button. As the masks are dragged and/or resized, the iFFT image will be calculated on-the-fly. The edge of the masks (3/10 of the mask diameter) is smoothed by a cosine function to remove the edge effect.
 
 ### 4.4 Filter
 
-Various filters for high-resolution (S)TEM images are implemented in TemCompanion, including Wiener, Average Background Subtraction (ABS), Non-Linear, Butterworth low-pass, and Gaussian filters, based on [hrtem_filter](https://github.com/matao1984/hrtem_filter). Details are discussed in [1], [2], [3], and [4]. Users can apply these filters on images with parameters configured in the "Filter settings" dialog. Parameters are summarized below:
+The HRTEM filters are based on the concept that the noise and crystalline signals in an high-resolution TEM image are usually distinguishable in the frequency domain. The Wiener filter has been demonstrated by Marks [[1]](#filter-ref-1) and Kilaas [[2]](#filter-ref-2), given as:
+
+$$
+\Theta_{WF}(\vb*{k})\approx\frac{\abs{F(\vb*{k})}^2-\abs{F_a(\vb*{k})}^2}{\abs{F(\vb*{k})}^2}
+$$
+
+where $F(\vb*{k})$ and $F_a(\vb*{k})$ are the Fourier transforms of raw image intensity and noise, respectively; $\vb*{k}$ denotes the reciprocal vector. $\abs{F_a(\vb*{k})}$ can be approximated by radially integrating the Fourier transform of the raw image $F(\vb*{k})$, extracting the background of the radially integrated spectrum, and inversely unpacked back to a 2D image [[3]](#filter-ref-3).
+
+An average background subtraction (ABS) filter was derived from the Wiener filter, yielding a slightly stronger filtering effect in the intermediate regime:
+
+$$
+\Theta_{ABSF}(\vb*{k}) = \Theta_{WF}(\vb*{k})\cdot\frac{\abs{F(\vb*{k})}}{\abs{F(\vb*{k})}+\abs{F_a(\vb*{k})}}=
+\frac{\abs{F(\vb*{k})}-\abs{F_a(\vb*{k})}}{\abs{F(\vb*{k})}}
+$$
+
+The non-linear filter was developed by Du [[4]](#filter-ref-4), combining the Wiener filter with a Gaussian low-pass filter. The non-linear filter is defined as:
+
+$$
+\Theta_{nl}(\vb*{k}) = \prod\limits_{i=1}^{N}[\Theta_{lp,i}(\vb*{k}) + \Theta_{WF,i}(\vb*{k}) - \Theta_{lp,i}(\vb*{k})\cdot\Theta_{WF,i}(\vb*{k})]
+$$
+
+where $\Theta_{lp}(\vb*{k})$ is the low-pass fillter at iteration $i$, and $N$ is the number of iterations.
+
+
+These filters are implemented in TemCompanion, based on [hrtem_filter](https://github.com/matao1984/hrtem_filter). Users can apply these filters on images with parameters configured in the "Filter settings" dialog. Parameters are summarized below:
 
 _Delta_ for WF, ABSF, and NL: A threshold used to extract the average background from the FFT of input images. When the difference between the previous iteration and the current background is smaller than delta% the iteration will stop. A bigger delta would preserve more FFT spots and hence more crystalline information, but consumes more time. Default is 10%.
 
@@ -293,43 +452,45 @@ _Low pass Gaussian cutoff_: A fraction in Fourier space where the low-pass filte
 
 __Note__: When both the _High pass Gaussian cutoff_ and _Low pass Gaussian cutoff_ are specified for a valid number between 0-1, a band-pass filter is performed.
 
-[1] LD Marks, Ultramicroscopy, 62 (1996), 43. [10.1016/0304-3991(95)00085-2](https://doi.org/10.1016/0304-3991(95)00085-2)
 
-[2] R Kilaas, J. Microscopy, 190 (1998), 45. [10.1046/j.1365-2818.1998.3070861.x](https://doi.org/10.1046/j.1365-2818.1998.3070861.x)
+<a id="filter-ref-1"></a>[1] LD Marks, Ultramicroscopy, 62 (1996), 43. [10.1016/0304-3991(95)00085-2](https://doi.org/10.1016/0304-3991(95)00085-2)
 
-[3] H Du, Ultramicroscopy, 151 (2015), 62. [10.1016/j.ultramic.2014.11.012](https://doi.org/10.1016/j.ultramic.2014.11.012)
+<a id="filter-ref-2"></a>[2] R Kilaas, J. Microscopy, 190 (1998), 45. [10.1046/j.1365-2818.1998.3070861.x](https://doi.org/10.1046/j.1365-2818.1998.3070861.x)
 
-[4] T. Ma, Microsc. Microanal. 30 (2024) ozae044.213. [10.1093/mam/ozae044.213](https://doi.org/10.1093/mam/ozae044.213)
+<a id="filter-ref-3"></a>[3] T. Ma, Microsc. Microanal. 30 (2024) ozae044.213. [10.1093/mam/ozae044.213](https://doi.org/10.1093/mam/ozae044.213)
+
+<a id="filter-ref-4"></a>[4] H Du, Ultramicroscopy, 151 (2015), 62. [10.1016/j.ultramic.2014.11.012](https://doi.org/10.1016/j.ultramic.2014.11.012)
+
 
 ### 4.5 Stack Operations
 
 When an image stack is open, all frames are loaded and the first frame is displayed with a slider for frame navigation. Press ``Space`` to start/stop playback (default frame time: 100 ms, 10 Hz). The `,` and `.` keys move one frame backward/forward. Additional stack-specific operations are available in the "Stack" menu.
 
-- Crop stack:
+#### Crop stack:
 
 Crop the entire stack from a rectangle ROI. Manual input is also allowed.
 
-- Rotate stack:
+#### Rotate stack:
 
 Rotate the entire stack counterclockwise by a given angle.
 
-- Flip stack:
+#### Flip stack:
 
 Flip the entire stack horizontally or vertically.
 
-- Resampling stack:
+#### Resampling stack:
 
 Resample every frame of the entire stack by a given factor. e.g., A factor of 2 will upsample a 1024x1024 image to 2048x2048; and a factor of 0.5 will downsample it to 512x512.
 
-- Reslice stack:
+#### Reslice stack:
 
 Extract a slice in the way that the x is along the line ROI that can be dragged and resized, and the y is along the stack direction.
 
-- Sort stack:
+#### Sort stack:
 
 Reorder the frames of the image stack by dragging the frames in a separate dialog. The frames can also be deleted from the context menu from a mouse right click.
 
-- Align stack with cross-correlation:
+#### Align stack with cross-correlation:
 
 A reliable stack alignment method using the phase cross-correlation algorithm with sub-pixel precision. This is commonly adopted for aligning (S)TEM images. For periodic images, e.g., HR(S)TEM images with lattice, a Hann window should be applied to the images prior to compute the phase cross-correlation to suppress the periodic features. Users can also decide whether to crop the aligned frames to the common area with an option of cropping them to the biggest square.
 
@@ -337,7 +498,7 @@ The images can be normalized before running the alignment. This can be set by ch
 
 The "Use phase correlation" option determines the normalization factor for the correlation calculation. If enabled, the correlation will be normalized by the magnitude of $FFT(ref) {\cdot}FFT(moving)^*$. Otherwise, no normalization is performed. Using phase correlation can help to reduce the impact of non-uniform contrast changes.
 
-- Align stack with optical flow iLK
+#### Align stack with optical flow iLK
 
 Optical flow with an iterative Lucas-Kanade (iLK) solver is a commonly used non-rigid registration algorithm. TemCompanion uses [``skimage.registration.optical_flow_ilk``](https://scikit-image.org/docs/0.23.x/api/skimage.registration.html#skimage.registration.optical_flow_ilk). For best results, pre-align the stack with rigid registration first.
 
@@ -349,19 +510,19 @@ _Prefilter before alignment_: Whether to prefilter the estimated optical flow be
 
 _Integrate with Gaussian kernel_: If checked, a Gaussian kernel is used for the local integration. Otherwise, a uniform kernel is used. This helps to smooth the displacement field.
 
-- Integrate stack:
+#### Integrate stack:
 
 Average through all the frames along the stack direction.
 
-- Export as tiff stack:
+#### Export as tiff stack:
 
 Export the current image stack as a one-file tiff stack. This file can be imported into various image processing software like ImageJ, Gatan DigitalMicrograph, etc. The pixel calibration is embedded in the tiff and can usually be read by the image processing software.
 
-- Export as GIF animation:
+#### Export as GIF animation:
 
 Export the current image stack as gif animation. The duration of each frame can be set in the dialog. An optional label can be added to the animation, either static or dynamic with a pythonic expression with `{fn}` that denotes the frame number (starting from 1). For example, if this is a thickness stack and the thickness of each frame is 2 nm, `z = {fn*2} nm` out puts a label of "z = x nm" on each frame where x = frame number x 2. This is a good way to show the stack as movies in e.g. PowerPoint slides.
 
-- Save as series:
+#### Save as series:
 
 Save every frame of the entire stack into a folder. The supported image formats are described in 3.2.
 
@@ -376,31 +537,31 @@ The 4D-STEM data is displayed in two linked preview windows: a virtual image win
 
 
 #### 4.6.1 Virtual image window
-- File:
+##### File:
 
 This menu contains "Save as", "Copy Image to Clipboard", "New Image from Display", "Image Settings", "Close", and "Close All", which work the same way as in standard image windows. "New Image from Display" creates a copy of the current image and opens it as an image signal with full image-processing/analysis functions.
 
-- Process:
+##### Process:
 
   - Crop: Crop data in real space (scan positions) using a rectangular ROI. Manual input is also supported.
   - Flip Horizontal/Vertical: Flip the real-space (scan positions) accordingly.
 
-- Analysis:
+##### Analysis:
 
 This menu contains "Set Scale", "Measure", "Measure Angle", and "Line Profile" for the current virtual image. "Set Scale" updates real-space pixel calibration (scan size) for the dataset.
 
-- Detector:
+##### Detector:
 
   - Point: A draggable point ROI on the virtual image that specifies which scan position the diffraction window displays.
   - Rectangle: A draggable and resizable rectangle that averages diffraction patterns in the selection and displays the averaged pattern in the diffraction window.
 
   Note that detector ROI positions can also be adjusted with arrow keys. Detector ROIs can be deleted by selecting "Delete ROI" from the right-click context menu.
 
-- FFT:
+##### FFT:
 
 This menu contains "FFT", "Windowed FFT", and "Live FFT" that calculate the Fourier transforms from the current virtual image.
 
-- Info:
+##### Info:
 
 This menu displays the image information as well as the metadata.
 
@@ -447,6 +608,12 @@ Some default settings for TemCompanion are saved in the default_config.json file
 
   "fft_pvmax": 99.9, -> Default percentile to calculate the vmax for FFTs;
 
+  "4dstem_pvmin": 0.1, -> Default lower percentile for 4D-STEM diffraction image contrast;
+
+  "4dstem_pvmax": 99, -> Default upper percentile for 4D-STEM diffraction image contrast;
+
+  "4dstem_lazy": true, -> Load 4D-STEM data lazily by default when supported by the selected reader;
+
   "gamma": 1.0, -> Default gamma correction;
 
   "scalebar": true, -> Whether to display a scalebar;
@@ -461,11 +628,11 @@ Some default settings for TemCompanion are saved in the default_config.json file
 
   "colorbar": false, -> Whether to add a colorbar to images;
 
+  "colorwheel": true, -> Default state of the "Show color wheel" setting for complex images;
+
   "edgesmooth": 0.3, -> Default edge smooth factor for iFFT from masks;
 
   "playback_speed": 100, -> Default playback speed in ms for stack images;
-
-  "gif_duration": 200, -> Default frame duration for gif animation;
 
   "alignment_precision": 0.01, -> Subpixel precision for stack alignment with cross-correlation
 
@@ -510,6 +677,8 @@ Some default settings for TemCompanion are saved in the default_config.json file
   "GS-cutoff": "0.3"
 
   "default_open": "Velox emd Files (*.emd)", -> Default file type for "Open Images";
+
+  "default_open_4dstem": "EMPAD Files (*.xml)", -> Default file type for "Open 4D-STEM";
 
   "default_batch_open": "Velox emd Files (*.emd)", -> Default file type for the Batch Convert;
 

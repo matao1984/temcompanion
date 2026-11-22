@@ -21,7 +21,6 @@ from PyQt5.QtGui import QIcon, QDesktopServices
 
 import sys
 import os
-import markdown
 
 
 # ===================Import internal modules==========================================
@@ -31,6 +30,7 @@ from .batch_convert import BatchConverter
 from .canvas import PlotCanvas
 from .stem4d import PlotCanvas4D
 from .UI_elements import Resize4DSTEMDialog, HDF5LoaderDialog
+from .user_guide import UserGuideView, render_user_guide
 
 
 # =====================Main Window UI ===============================================
@@ -542,67 +542,24 @@ border: 2px solid #FF8C00;
 
     # =====================================================================
     def show_user_guide(self):
-        """Display the User Guide in a dialog with markdown rendering"""
+        """Display the User Guide in an offline-capable browser dialog."""
+        guide_dir = os.path.join(self.wkdir, "docs")
+        try:
+            html = render_user_guide(guide_dir)
+        except (OSError, UnicodeError) as e:
+            QMessageBox.warning(self, "User Guide", f"Cannot load the User Guide: {e}")
+            return
+
         dialog = QDialog(self)
         dialog.setWindowTitle(f"{self.ver}: User Guide")
         dialog.resize(950, 750)
-
         layout = QVBoxLayout()
-        browser = QTextBrowser()
-        browser.setOpenExternalLinks(True)  # Enable clickable links
-
-        # Find the User Guide markdown file
-        # Try to locate it relative to this file
-        guide_path = os.path.join(self.wkdir, "docs", "User Guide.md")
-
-        if os.path.exists(guide_path):
-            try:
-                with open(guide_path, "r", encoding="utf-8") as f:
-                    md_text = f.read()
-
-                # Try to convert markdown to HTML for better rendering
-                try:
-                    html = markdown.markdown(
-                        md_text, extensions=["extra", "codehilite", "tables", "toc"]
-                    )
-                    # Add some basic CSS styling
-                    styled_html = f"""
-                    <html>
-                    <head>
-                    <style>
-                        body {{ font-family: Arial, sans-serif; line-height: 1.6; padding: 20px; }}
-                        h1 {{ color: #2c3e50; border-bottom: 2px solid #3498db; padding-bottom: 10px; }}
-                        h2 {{ color: #34495e; margin-top: 30px; }}
-                        h3 {{ color: #7f8c8d; }}
-                        code {{ background-color: #f4f4f4; padding: 2px 6px; border-radius: 3px; }}
-                        pre {{ background-color: #f4f4f4; padding: 10px; border-radius: 5px; overflow-x: auto; }}
-                        a {{ color: #3498db; }}
-                        ul {{ margin-left: 20px; }}
-                        li {{ margin: 5px 0; }}
-                    </style>
-                    </head>
-                    <body>
-                    {html}
-                    </body>
-                    </html>
-                    """
-                    browser.setHtml(styled_html)
-                except ImportError:
-                    # markdown module not available, display as plain text
-                    browser.setPlainText(md_text)
-            except Exception as e:
-                browser.setPlainText(f"Error loading User Guide: {str(e)}")
-        else:
-            browser.setHtml(
-                "<h2>User Guide not found</h2>"
-                "<p>The User Guide document could not be located.</p>"
-                "<p>Please visit <a href='https://github.com/matao1984/temcompanion'>TemCompanion GitHub</a> for documentation.</p>"
-                "<p>Or contact: <a href='mailto:matao1984@gmail.com'>matao1984@gmail.com</a></p>"
-            )
-
+        browser = UserGuideView(dialog)
+        browser.setHtml(html, QUrl.fromLocalFile(os.path.join(guide_dir, "index.html")))
         layout.addWidget(browser)
         dialog.setLayout(layout)
         dialog.exec_()
+        dialog.deleteLater()
 
     # =====================================================================
 

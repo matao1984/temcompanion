@@ -14,5 +14,11 @@ theme: mkdocs
 extra_css:
   - css/extra.css
 
+markdown_extensions:
+  - pymdownx.arithmatex:
+      generic: true
+
 extra_javascript:
   - js/latest-release.js
+  - js/mathjax.js
+  - https://unpkg.com/mathjax@3.2.2/es5/tex-mml-chtml.js

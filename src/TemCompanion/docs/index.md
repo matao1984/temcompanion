@@ -1,7 +1,8 @@
 # Welcome to TemCompanion
 
 <img src="img/favicon.ico" alt="TemCompanion logo" width="144">
-<div class="text-left">
+
+<div class="d-flex flex-wrap gap-2">
     <a href="https://github.com/matao1984/temcompanion/releases"
      class="btn btn-primary" target="_blank" rel="noopener noreferrer">Download</a>
     <a href="User%20Guide/" class="btn btn-primary" target="_blank" rel="noopener noreferrer">User Guide</a>

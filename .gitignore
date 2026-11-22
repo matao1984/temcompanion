@@ -38,6 +38,7 @@ wheels/
 
 # PyInstaller
 *.spec
+!TemCompanion.spec
 build/
 dist/*.zip
 

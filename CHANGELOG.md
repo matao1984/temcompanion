@@ -2,6 +2,10 @@
 
 All notable changes to this project are documented in this file.
 
+### 2.0.0b1
+- Added calibrate center for 4D-STEM data
+- Suuport strain mapping from 4D-STEM data by quantifying spot positions
+
 ### 1.4.2
 - Fixed a bug in loading stack images with 3d arrays caused by the construction of color wheel.
 - Fixed incorrect positions for stack reslicing.

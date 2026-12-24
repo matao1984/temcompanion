@@ -19,6 +19,10 @@ Your support is important! <a href="https://paypal.me/matao1984?country.x=US&amp
 
 <!-- CHANGELOG_SNIPPET_START -->
 
+### 2.0.0b1
+- Added calibrate center for 4D-STEM data
+- Suuport strain mapping from 4D-STEM data by quantifying spot positions
+
 ### 1.4.2
 - Fixed a bug in loading stack images with 3d arrays caused by the construction of color wheel.
 - Fixed incorrect positions for stack reslicing.
@@ -38,22 +42,6 @@ Your support is important! <a href="https://paypal.me/matao1984?country.x=US&amp
 - Fixed reading DigitalMicrograph files saved in GMS 3.6.2.
 - Added indicators on image when measuring peaks from line profile.
 - Save numpy files with metadata saved in json.
-
-### 1.4.0
-- Added support for 4D-STEM data.
-- Supported formats:
-  - EMPAD (*.xml + *.raw)
-  - USID (*.hdf5)
-  - Gatan DigitalMicrograph (*.dm3, *.dm4) (Experimental)
-  - py4DSTEM (*.h5, *.hdf5) (Experimental)
-  - Numpy Array Files (*.npy)
-- Available functions for 4D-STEM data include:
-  - View and navigate the 4D data in both real space and reciprocal space
-  - Crop and flip data in both spaces
-  - Calibrate both real space and reciprocal space
-  - Generate virtual image from point, circle, or annular detectors with interactive and resizable ROIs
-  - Average diffraction patterns from selected regions in real space
-  - CoM, iCoM, dCoM, DPC, iDPC, and dDPC reconstruction from 4D-STEM data
 
 <!-- CHANGELOG_SNIPPET_END -->
 See the [full change history](User%20Guide.md#8-change-history) for earlier releases.

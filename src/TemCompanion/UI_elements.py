@@ -26,9 +26,12 @@ from PyQt5.QtWidgets import (
     QListWidgetItem,
     QTreeWidget,
     QTreeWidgetItem,
+    QSpinBox,
+    QDoubleSpinBox,
 )
 from PyQt5.QtCore import Qt, pyqtSignal, QSize, QTimer
 from PyQt5.QtGui import (
+    QFontMetrics,
     QImage,
     QPixmap,
     QIcon,
@@ -558,6 +561,10 @@ class MainFrameCanvas(QWidget):
                     axis.setTextPen(pg.mkPen("black"))
                     axis.setPen(pg.mkPen("black"))
 
+                    # Inset the bar so the end labels stay within the image height
+                    pad = QFontMetrics(QApplication.font()).height() // 2
+                    self.colorbar.setContentsMargins(0, pad, 0, pad)
+
                     layout = self.plot.plotItem.layout
                     layout.setColumnFixedWidth(5, cb_width + 40)
                     self.cb_width = 77
@@ -631,15 +638,15 @@ class MainFrameCanvas(QWidget):
         if self.layout.itemAt(1) is None:
             self.layout.addWidget(self.plot)
 
-    def custom_auto_range(self):
+    def custom_auto_range(self, offset_x=0, offset_y=0):
         img = self.image_item.image
         scale = self.parent().scale if hasattr(self.parent(), "scale") else 1
 
         if img is not None:
             vb = self.plot.getPlotItem().getViewBox()
             vb.setRange(
-                xRange=(0, (img.shape[1] - 1) * scale),
-                yRange=(0, (img.shape[0] - 1) * scale),
+                xRange=(offset_x, img.shape[1] * scale + offset_x),
+                yRange=(offset_y, img.shape[0] * scale + offset_y),
                 padding=0,
                 update=True,
             )
@@ -3650,3 +3657,294 @@ class RemoveNaNDialog(QDialog):
         else:
             self.method = "average"
         self.accept()
+
+
+def _move_left_of_parent(dialog):
+    """Place a dialog beside its parent window, keeping it on screen."""
+    if dialog.parentWidget() is None:
+        return
+    parent_frame = dialog.parentWidget().window().frameGeometry()
+    screen = (
+        QApplication.screenAt(parent_frame.center()) or QApplication.primaryScreen()
+    )
+    available = screen.availableGeometry()
+    frame = dialog.frameGeometry()
+    x = parent_frame.left() - frame.width()
+    y = parent_frame.top()
+    x = max(available.left(), min(x, available.right() - frame.width() + 1))
+    y = max(available.top(), min(y, available.bottom() - frame.height() + 1))
+    dialog.move(x, y)
+
+
+class FindDiffractionSpotsDialog(QDialog):
+    test_requested = pyqtSignal()
+    proceed_requested = pyqtSignal()
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Find diffraction spots")
+        layout = QVBoxLayout(self)
+        layout.addWidget(
+            QLabel(
+                "Place the red circle on (1, 0) and the green circle on (0, 1).\n"
+                "Resize either circle to change the fitting radius."
+            )
+        )
+        form = QFormLayout()
+        self.extent = QSpinBox()
+        self.extent.setRange(1, 20)
+        self.extent.setValue(2)
+        form.addRow("Index extent:", self.extent)
+        layout.addLayout(form)
+        self.threshold_label = QLabel()
+        layout.addWidget(self.threshold_label)
+        self.threshold = QSlider(Qt.Horizontal)
+        self.threshold.setRange(0, 100)
+        self.threshold.setValue(50)
+        self.threshold.setToolTip(
+            "Spots whose correlation with the center disk template is lower are rejected."
+        )
+        self.threshold.valueChanged.connect(
+            lambda value: self.threshold_label.setText(
+                f"Minimum correlation: {value / 100:.2f}"
+            )
+        )
+        self.threshold_label.setText(
+            f"Minimum correlation: {self.threshold.value() / 100:.2f}"
+        )
+        layout.addWidget(self.threshold)
+        self.gaussian_check = QCheckBox("Apply Gaussian filter before spot refinement")
+        self.gaussian_check.setToolTip(
+            "Smooth the data with a Gaussian (sigma = 1 pixel) before template matching."
+        )
+        layout.addWidget(self.gaussian_check)
+        self.edge_check = QCheckBox("Match edge images")
+        self.edge_check.setToolTip(
+            "Match intensity gradients instead of intensities. "
+            "This can help if the disks have uneven intensity."
+        )
+        layout.addWidget(self.edge_check)
+        buttons = QHBoxLayout()
+        test = QPushButton("Test current pattern")
+        test.clicked.connect(self.test_requested.emit)
+        buttons.addWidget(test)
+        proceed = QPushButton("Find all")
+        proceed.clicked.connect(self.proceed_requested.emit)
+        buttons.addWidget(proceed)
+        cancel = QPushButton("Cancel")
+        cancel.clicked.connect(self.reject)
+        buttons.addWidget(cancel)
+        layout.addLayout(buttons)
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        _move_left_of_parent(self)
+
+
+class StrainReferenceDialog(QDialog):
+    proceed_requested = pyqtSignal()
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Select reference region")
+        layout = QVBoxLayout(self)
+        layout.addWidget(
+            QLabel(
+                "Select reference region:\n"
+                "drag or resize the rectangle on the virtual image, then press Proceed."
+            )
+        )
+        form = QFormLayout()
+        self.dp_rotation = QDoubleSpinBox()
+        self.dp_rotation.setRange(-360, 360)
+        self.dp_rotation.setDecimals(2)
+        self.dp_rotation.setSuffix("\u00b0")
+        self.dp_rotation.setToolTip(
+            "Rotation from the scan coordinates to the diffraction pattern coordinates.\n"
+            "A positive angle means the scan x axis appears in the diffraction pattern\n"
+            "turned from +x (right) toward +y (down), i.e. clockwise on screen.\n"
+            "The strain components are reported in the scan coordinates."
+        )
+        form.addRow("Diffraction pattern rotation:", self.dp_rotation)
+        self.strain_limit = QDoubleSpinBox()
+        self.strain_limit.setDecimals(3)
+        self.strain_limit.setRange(0.001, 10)
+        self.strain_limit.setSingleStep(0.01)
+        self.strain_limit.setValue(0.1)
+        self.strain_limit.setPrefix("\u00b1")
+        self.strain_limit.setToolTip("Color limits of the Exx, Eyy and Exy maps.")
+        form.addRow("Strain display limit:", self.strain_limit)
+        self.rotation_limit = QDoubleSpinBox()
+        self.rotation_limit.setRange(0.01, 180)
+        self.rotation_limit.setSingleStep(0.5)
+        self.rotation_limit.setValue(2)
+        self.rotation_limit.setPrefix("\u00b1")
+        self.rotation_limit.setSuffix("\u00b0")
+        self.rotation_limit.setToolTip(
+            "Color limits of the Omega (rotation) map, in degrees."
+        )
+        form.addRow("Rotation display limit:", self.rotation_limit)
+        layout.addLayout(form)
+        buttons = QHBoxLayout()
+        proceed = QPushButton("Proceed")
+        proceed.clicked.connect(self.proceed_requested.emit)
+        buttons.addWidget(proceed)
+        cancel = QPushButton("Cancel")
+        cancel.clicked.connect(self.reject)
+        buttons.addWidget(cancel)
+        layout.addLayout(buttons)
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        _move_left_of_parent(self)
+
+
+# ==========================Align diffraction patterns dialog========================
+class AlignDiffractionDialog(QDialog):
+    def __init__(self, scan_size, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Align diffraction patterns")
+        layout = QVBoxLayout()
+
+        help_text = QLabel(
+            "Drag the selection on the center spot to align the diffraction patterns. \n"
+            "The selection should include the center spots for all the patterns. \n"
+            "Resize the selection box to adjust the area used for alignment."
+        )
+        layout.addWidget(help_text)
+
+        method_layout = QFormLayout()
+        self.method = QComboBox()
+        self.method.addItems(["Template matching", "Center of mass"])
+        self.method.setToolTip(
+            "Template matching: patterns are roughly aligned by center of mass, the\n"
+            "averaged center disk is used as a template to refine every center.\n"
+            "Center of mass: binary center of mass of the selected region only."
+        )
+        method_layout.addRow("Method:", self.method)
+        layout.addLayout(method_layout)
+
+        self.batch_size_label = QLabel()
+        layout.addWidget(self.batch_size_label)
+        self.batch_size = QSlider(Qt.Horizontal)
+        self.batch_size.setRange(1, scan_size[0])
+        self.batch_size.setSingleStep(1)
+        self.batch_size.setValue(min(4, scan_size[0]))
+        self.batch_size.setToolTip(
+            "The number of scan rows to process in each batch. \n"
+            "Larger batch sizes may speed up processing but use more memory."
+        )
+        self.batch_size.valueChanged.connect(
+            lambda value: self.batch_size_label.setText(
+                f"Batch size (scan rows): {value}"
+            )
+        )
+        self.batch_size_label.setText(
+            f"Batch size (scan rows): {self.batch_size.value()}"
+        )
+        layout.addWidget(self.batch_size)
+
+        self.threshold_label = QLabel()
+        layout.addWidget(self.threshold_label)
+        self.threshold = QSlider(Qt.Horizontal)
+        self.threshold.setRange(-30, 30)
+        self.threshold.setSingleStep(1)
+        self.threshold.setValue(15)
+        self.threshold.setToolTip(
+            "The threshold for center detection using center of mass. \n"
+            "Higher values may ignore weaker pixels, while lower values may include noise."
+        )
+        self.threshold.valueChanged.connect(
+            lambda value: self.threshold_label.setText(f"Threshold: {value / 10:.1f}")
+        )
+        self.threshold_label.setText(f"Threshold: {self.threshold.value() / 10:.1f}")
+        layout.addWidget(self.threshold)
+
+        self.gaussian_check = QCheckBox("Apply Gaussian filter before center detection")
+        self.gaussian_check.setChecked(True)
+        self.gaussian_check.setToolTip(
+            "Smooth each selected diffraction region with a Gaussian filter "
+            "(sigma = 1 pixel) before thresholding."
+        )
+        layout.addWidget(self.gaussian_check)
+
+        self.fit_plane_check = QCheckBox("Fit a plane to the center spot")
+        self.fit_plane_check.setChecked(True)
+        self.fit_plane_check.setToolTip(
+            "Usually the center position shifts systematically with the scan position. \n"
+            "This can be corrected by fitting a linear plane."
+        )
+        layout.addWidget(self.fit_plane_check)
+
+        self.refine_twice_check = QCheckBox("Refine centers for two passes")
+        self.refine_twice_check.setChecked(True)
+        self.refine_twice_check.setToolTip(
+            "Run a second detection with the box centered on the first-pass centers. "
+            "Plane fitting, if enabled, is applied after each pass."
+        )
+        layout.addWidget(self.refine_twice_check)
+
+        self.edge_check = QCheckBox("Match edge images")
+        self.edge_check.setToolTip(
+            "Match intensity gradients instead of intensities. "
+            "This can help if the center disk has uneven intensity."
+        )
+        layout.addWidget(self.edge_check)
+
+        def update_method(index):
+            self.edge_check.setEnabled(index == 0)
+            self.refine_twice_check.setEnabled(index == 1)
+
+        self.method.currentIndexChanged.connect(update_method)
+        update_method(self.method.currentIndex())
+
+        # self.shift_dp_check = QCheckBox("Shift diffraction data")
+        # self.shift_dp_check.setChecked(False)
+        # self.shift_dp_check.setToolTip(
+        #     "If checked, the diffraction patterns will be shifted."
+        # )
+        # layout.addWidget(self.shift_dp_check)
+
+        button_layout = QHBoxLayout()
+
+        test_button = QPushButton("Test")
+        test_button.setToolTip("Test the alignment on the current diffraction pattern.")
+        test_button.clicked.connect(self.test_alignment)
+        button_layout.addWidget(test_button)
+
+        ok_button = QPushButton("Proceed")
+        ok_button.setToolTip("Proceed with the alignment on all diffraction patterns.")
+        ok_button.clicked.connect(self.handle_ok)
+        button_layout.addWidget(ok_button)
+
+        cancel_button = QPushButton("Cancel")
+        cancel_button.clicked.connect(self.reject)
+        button_layout.addWidget(cancel_button)
+
+        layout.addLayout(button_layout)
+
+        self.setLayout(layout)
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        _move_left_of_parent(self)
+
+    def handle_ok(self):
+        self.batch_size_value = self.batch_size.value()
+        self.threshold_value = self.threshold.value() / 10
+        self.fit_plane = self.fit_plane_check.isChecked()
+        self.refine_twice = self.refine_twice_check.isChecked()
+        self.apply_gaussian = self.gaussian_check.isChecked()
+        self.use_template = self.method.currentIndex() == 0
+        self.match_edges = self.edge_check.isChecked()
+        # self.shift_dp = self.shift_dp_check.isChecked()
+        self.accept()
+
+    def test_alignment(self):
+        self.threshold_value = self.threshold.value() / 10
+        self.parent().master_handle.test_diffraction_center(
+            self.threshold_value,
+            self.gaussian_check.isChecked(),
+            self.method.currentIndex() == 0,
+            self.edge_check.isChecked(),
+        )

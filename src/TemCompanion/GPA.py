@@ -143,6 +143,8 @@ def refine_center(img, g, r):
     Refine the g vector center with center of mass
     g: tuple of (x, y)
     r: radius for window size
+
+    Returns the original g object if the window contains no foreground pixels.
     """
     window_size = r
     x = int(g[0])

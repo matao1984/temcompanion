@@ -78,7 +78,7 @@ from .GPA import GPA, norm_img, create_mask, refine_center
 
 
 class PlotCanvas(QMainWindow):
-    def __init__(self, img, parent):
+    def __init__(self, img, parent, canvas_type=MainFrameCanvas):
         # parent must be the main UI_TemCompanion window
         super().__init__(parent)
         self.ver = self.parent().ver
@@ -120,7 +120,7 @@ class PlotCanvas(QMainWindow):
         self.attribute["dimension"] = dimension
 
         # Create Image with canvas
-        self.canvas = MainFrameCanvas(img, parent=self)
+        self.canvas = canvas_type(img, parent=self)
         self.setCentralWidget(self.canvas)
 
         # Create scalebar
@@ -560,6 +560,9 @@ class PlotCanvas(QMainWindow):
             # Keep the history
             self.update_metadata(f"Scale updated to {scale} {units}")
 
+    def display_coordinates(self, x, y):
+        return x, y
+
     def on_mouse_move(self, pos):
         if self.canvas.image_item:
             mouse_point = self.canvas.plot.plotItem.vb.mapSceneToView(pos)
@@ -571,8 +574,9 @@ class PlotCanvas(QMainWindow):
 
             if 0 <= int(img_x) < img_size[-1] and 0 <= int(img_y) < img_size[-2]:
                 # Update all labels with offsets
-                x_label = f"{x + self.canvas.offset_x:.3f} {self.units}"
-                y_label = f"{y + self.canvas.offset_y:.3f} {self.units}"
+                display_x, display_y = self.display_coordinates(x, y)
+                x_label = f"{display_x + self.canvas.offset_x:.3f} {self.units}"
+                y_label = f"{display_y + self.canvas.offset_y:.3f} {self.units}"
                 if self.canvas.data_type == "Complex Image":
                     value = self.canvas.img_data[int(img_y), int(img_x)]
                     val_label = f"{value.real:.3f}{value.imag:+.3f}j"
@@ -580,7 +584,8 @@ class PlotCanvas(QMainWindow):
                     value = self.canvas.current_img[int(img_y), int(img_x)]
                     val_label = f"{value:.3f}"
                 self.pixel_label.setText(
-                    f"{x_label} | {img_x:.1f} px, {y_label} | {img_y:.1f} px, {val_label}"
+                    f"{x_label} | {display_x / self.scale:.1f} px, "
+                    f"{y_label} | {display_y / self.scale:.1f} px, {val_label}"
                 )
 
             else:
@@ -998,14 +1003,19 @@ class PlotCanvas(QMainWindow):
                 print(f"Error closing plot {plot}: {e}, ignored.")
 
     def copy_img(self):
-        # Grab the ViewBox as a QPixmap.
-        # Because a ViewBox is a QGraphicsItem, not a QWidget, we must grab its parent GraphicsView.
-        # The `PlotWidget` is a `GraphicsView` that contains the `ViewBox`.
-        pixmap = (
-            self.canvas.viewbox.scene()
-            .views()[0]
-            .grab(self.canvas.viewbox.sceneBoundingRect().toRect())
-        )
+        viewbox = self.canvas.viewbox
+        view = viewbox.scene().views()[0]
+        scene_rect = viewbox.mapRectToScene(viewbox.rect())
+        image_item = getattr(self.canvas, "image_item", None)
+        if image_item is not None:
+            # Leave out any background around the image
+            scene_rect &= image_item.mapRectToScene(image_item.boundingRect())
+        colorbar = getattr(self.canvas, "colorbar", None)
+        if colorbar is not None:
+            # Widen to the color bar, keeping the image height
+            scene_rect.setRight(colorbar.sceneBoundingRect().right())
+        viewport_rect = view.viewportTransform().mapRect(scene_rect).toRect()
+        pixmap = view.viewport().grab(viewport_rect)
 
         # Set the pixmap to the clipboard
         clipboard = QApplication.clipboard()
@@ -2344,7 +2354,7 @@ class PlotCanvas(QMainWindow):
             # Update radial integration dialog
             # self.radial_integration_dialog.update_center((cx_pix, cy_pix))
 
-            cx, cy = cx_pix * self.scale, cy_pix * self.scale
+            cx, cy = (cx_pix + 0.5) * self.scale, (cy_pix + 0.5) * self.scale
             x, y = cx - radius, cy - radius
             # Update selector position
             selector.sigRegionChangeFinished.disconnect(
@@ -2433,15 +2443,15 @@ class PlotCanvas(QMainWindow):
 
             radius = selector.size()[0] / 2
             window_size = int(radius / self.scale)  # in pixels
-            x0 = round((x + radius) / self.scale)
-            y0 = round((y + radius) / self.scale)
+            x0 = int((x + radius) / self.scale)
+            y0 = int((y + radius) / self.scale)
             cx_pix, cy_pix = refine_center(image_data, (x0, y0), window_size)
             cx = cx_pix * self.scale
             cy = cy_pix * self.scale
             reciprocal_distance = ((cx - center_x) ** 2 + (cy - center_y) ** 2) ** 0.5
             if reciprocal_distance < 1e-6:
                 reciprocal_distance = 1e-6  # Prevent division by zero
-            x, y = cx - radius, cy - radius
+            x, y = cx + 0.5 * self.scale - radius, cy + 0.5 * self.scale - radius
             distance = 1 / reciprocal_distance
 
             angle = calculate_angle_to_horizontal((center_x, center_y), (cx, cy))
@@ -2575,7 +2585,7 @@ class PlotCanvas(QMainWindow):
             x0 = int((x + radius) / self.scale)
             y0 = int((y + radius) / self.scale)
             cx_pix, cy_pix = refine_center(image_data, (x0, y0), window_size)
-            cx, cy = cx_pix * self.scale, cy_pix * self.scale
+            cx, cy = (cx_pix + 0.5) * self.scale, (cy_pix + 0.5) * self.scale
             x, y = cx - radius, cy - radius
 
             # Update selector position
@@ -2585,10 +2595,10 @@ class PlotCanvas(QMainWindow):
 
             self.temp_center.append((cx_pix, cy_pix))
 
-    def show_crosshair(self):
-        cx_pix, cy_pix = self.canvas.center
-        cx = cx_pix * self.scale
-        cy = cy_pix * self.scale
+    def show_crosshair(self, center=None):
+        cx_pix, cy_pix = self.canvas.center if center is None else center
+        cx = (cx_pix + 0.5) * self.scale
+        cy = (cy_pix + 0.5) * self.scale
 
         if self.crosshair is not None:
             self.canvas.plot.removeItem(self.crosshair[0])
@@ -2782,7 +2792,7 @@ class PlotCanvas(QMainWindow):
         self.worker.start()
 
     @pyqtSlot(tuple)
-    def display_gpa_result(self, result):
+    def display_gpa_result(self, result, strain_limit=None, rotation_limit=None):
         main_window = self.parent()
         # Display the GPA result
         exx, eyy, exy, oxy = result
@@ -2797,6 +2807,8 @@ class PlotCanvas(QMainWindow):
         # Set color map limits
         vmin = self.attribute["gpa"]["vmin"]
         vmax = self.attribute["gpa"]["vmax"]
+        if strain_limit is not None:
+            vmin, vmax = -strain_limit, strain_limit
 
         # Display the strain tensors
         exx_dict = copy.deepcopy(img)
@@ -2841,6 +2853,8 @@ class PlotCanvas(QMainWindow):
         main_window.preview_dict[preview_name_exy].canvas.attribute["cmap"] = "seismic"
         main_window.preview_dict[preview_name_exy].canvas.toggle_colorbar(show=True)
 
+        if rotation_limit is not None:
+            vmin, vmax = -rotation_limit, rotation_limit
         oxy_dict = copy.deepcopy(img)
         oxy_dict["data"] = oxy
         preview_name_oxy = self.canvas.canvas_name + "_oxy"
@@ -2898,14 +2912,18 @@ class PlotCanvas(QMainWindow):
             radius = mask.size()[0] / 2
             x0 = (mask.pos().x() + radius) / preview_fft.scale
             y0 = (mask.pos().y() + radius) / preview_fft.scale
-            g = x0, y0
+            g = int(x0), int(y0)
             window_size = int(radius / preview_fft.scale)  # in pixels
             g_refined = refine_center(img, g, window_size)
 
+            # refine_center returns the input unchanged when no peak is found.
+            if g_refined is g:
+                continue
+
             # Update mask position
             cx, cy = (
-                g_refined[0] * preview_fft.scale - radius,
-                g_refined[1] * preview_fft.scale - radius,
+                (g_refined[0] + 0.5) * preview_fft.scale - radius,
+                (g_refined[1] + 0.5) * preview_fft.scale - radius,
             )
             mask.setPos([cx, cy])
 

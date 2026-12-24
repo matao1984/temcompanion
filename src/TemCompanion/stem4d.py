@@ -1,5 +1,12 @@
-from PyQt5.QtWidgets import QAction, QToolBar, QFileDialog, QDialog, QApplication
-from PyQt5.QtCore import Qt, QRectF, QSize, QPointF, pyqtSignal
+from PyQt5.QtWidgets import (
+    QAction,
+    QToolBar,
+    QFileDialog,
+    QDialog,
+    QApplication,
+    QMessageBox,
+)
+from PyQt5.QtCore import Qt, QRectF, QSize, QPointF, QThread, pyqtSignal
 from PyQt5.QtGui import QIcon
 
 import pyqtgraph as pg
@@ -7,15 +14,324 @@ import pyqtgraph as pg
 import numpy as np
 import dask.array as da
 import os
+import sys
 import pickle
 import json
+import logging
+import multiprocessing
+from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, wait
 from rsciio.usid import file_writer as usid_writer
 
 from .canvas import PlotCanvas, Worker
 from .GPA import create_mask
 from .DPC import reconstruct_iDPC, reconstruct_dDPC
 from .functions import getDirectory, getFileNameType, save_as_tif16, save_with_pil
-from .UI_elements import RemoveNaNDialog
+from .stem4d_functions import (
+    get_origin_single_dp,
+    get_origins,
+    fit_origins_plane,
+    generate_vector_pattern,
+    find_diffraction_spots,
+    find_diffraction_spots_batch,
+    center_template,
+    match_origins,
+    match_position,
+    sampled_aligned_mean,
+    spot_template,
+    calculate_strain_maps,
+    shifted_detector_reduction,
+    shifted_diffraction_mean,
+    subpixel_shifted_diffraction_mean,
+    shifted_point_detector,
+)
+from .UI_elements import (
+    MainFrameCanvas,
+    RemoveNaNDialog,
+    AlignDiffractionDialog,
+    FindDiffractionSpotsDialog,
+    StrainReferenceDialog,
+)
+
+
+def _reject_strain_dialog(master):
+    dialog = getattr(master, "_strain_dialog", None)
+    if dialog is not None:
+        dialog.reject()
+
+
+def _block_canvas_actions(master):
+    """Disable the 4D-STEM menu and toolbar actions while a dialog is open."""
+    blocked = []
+    for canvas in (master.Q_canvas, master.R_canvas):
+        actions = canvas.menuBar().actions() + canvas.toolbar.actions()
+        while actions:
+            action = actions.pop()
+            if action.menu() is not None:
+                actions.extend(action.menu().actions())
+            elif action.isEnabled():
+                action.setEnabled(False)
+                blocked.append(action)
+    master._blocked_actions = blocked
+
+
+def _restore_canvas_actions(master):
+    for action in getattr(master, "_blocked_actions", []):
+        action.setEnabled(True)
+    master._blocked_actions = []
+
+
+def _center_offsets(frame, scan_shape):
+    """Calibrated center offsets, or zeros (pattern center) if not calibrated."""
+    if frame.center_offsetx is None or frame.center_offsety is None:
+        return np.zeros(scan_shape), np.zeros(scan_shape)
+    return frame.center_offsetx, frame.center_offsety
+
+
+class DiffractionSpotWorker(QThread):
+    progress = pyqtSignal(int, int)
+
+    def __init__(
+        self,
+        data,
+        centers_x,
+        centers_y,
+        vectors,
+        radius,
+        template,
+        min_correlation=0.5,
+        apply_gaussian=False,
+        match_edges=False,
+        max_workers=None,
+    ):
+        super().__init__()
+        self.data = data
+        self.centers_x, self.centers_y = centers_x, centers_y
+        self.vectors = vectors
+        self.radius = radius
+        self.template = template
+        self.min_correlation = min_correlation
+        self.apply_gaussian = apply_gaussian
+        self.match_edges = match_edges
+        self.max_workers = max_workers
+        self.positions = None
+        self.scores = None
+        self.error = None
+
+    def run(self):
+        try:
+            ny, nx = self.data.shape[:2]
+            positions = np.full((ny, nx, len(self.vectors), 2), np.nan)
+            scores = np.full((ny, nx, len(self.vectors)), np.nan)
+            frame_bytes = int(np.prod(self.data.shape[2:])) * self.data.dtype.itemsize
+            batch_size = max(1, min(16, 8 * 1024 * 1024 // max(frame_bytes, 1)))
+            task_count = ny * ((nx + batch_size - 1) // batch_size)
+            if self.max_workers is not None:
+                workers = self.max_workers
+            else:
+                workers = max(1, (os.cpu_count() or 1) - 1)
+            if workers < 1:
+                raise ValueError("max_workers must be positive")
+            workers = min(workers, task_count)
+            if sys.platform == "win32":
+                workers = min(workers, 61)
+
+            def batches():
+                for y in range(ny):
+                    for x in range(0, nx, batch_size):
+                        end = min(x + batch_size, nx)
+                        batch = self.data[y, x:end]
+                        if hasattr(batch, "compute"):
+                            batch = batch.compute()
+                        yield y, x, end, np.asarray(batch)
+
+            def arguments(y, x, end, batch):
+                return (
+                    batch,
+                    self.centers_x[y, x:end],
+                    self.centers_y[y, x:end],
+                    self.vectors,
+                    self.radius,
+                    self.template,
+                    self.min_correlation,
+                    self.apply_gaussian,
+                    self.match_edges,
+                )
+
+            completed = 0
+            if workers <= 1:
+                for y, x, end, batch in batches():
+                    positions[y, x:end], scores[y, x:end] = (
+                        find_diffraction_spots_batch(*arguments(y, x, end, batch))
+                    )
+                    completed += end - x
+                    self.progress.emit(completed, ny * nx)
+            else:
+                with ProcessPoolExecutor(
+                    max_workers=workers, mp_context=multiprocessing.get_context("spawn")
+                ) as executor:
+                    pending = {}
+
+                    def collect_completed():
+                        nonlocal completed
+                        done, _ = wait(pending, return_when=FIRST_COMPLETED)
+                        for future in done:
+                            row, start, stop = pending.pop(future)
+                            positions[row, start:stop], scores[row, start:stop] = (
+                                future.result()
+                            )
+                            completed += stop - start
+                            self.progress.emit(completed, ny * nx)
+
+                    for y, x, end, batch in batches():
+                        future = executor.submit(
+                            find_diffraction_spots_batch, *arguments(y, x, end, batch)
+                        )
+                        pending[future] = (y, x, end)
+                        if len(pending) >= 2 * workers:
+                            collect_completed()
+                    while pending:
+                        collect_completed()
+            self.positions, self.scores = positions, scores
+        except Exception as exc:
+            logging.exception("Diffraction spot detection failed")
+            self.error = str(exc) or type(exc).__name__
+        finally:
+            self.data = None
+
+
+class DiffractionAlignmentWorker(QThread):
+    progress = pyqtSignal(int, int)
+    fitting = pyqtSignal()
+
+    def __init__(
+        self,
+        data,
+        region,
+        threshold,
+        batch_rows,
+        fit_plane,
+        offset_x=None,
+        offset_y=None,
+        refine_twice=True,
+        apply_gaussian=False,
+        use_template=False,
+        match_edges=False,
+    ):
+        super().__init__()
+        self.data = data
+        self.region = region
+        self.threshold = threshold
+        self.batch_rows = batch_rows
+        self.fit_plane = fit_plane
+        self.offset_x = offset_x
+        self.offset_y = offset_y
+        self.refine_twice = refine_twice
+        self.apply_gaussian = apply_gaussian
+        self.use_template = use_template
+        self.match_edges = match_edges
+        self.origins = None
+        self.error = None
+        self.fallback_count = 0  # patterns using CoM after a failed match
+
+    def run(self):
+        try:
+            offset_x, offset_y = self.offset_x, self.offset_y
+            if self.use_template:
+                template, search_radius = center_template(
+                    self.data,
+                    self.region,
+                    self.threshold,
+                    offset_x,
+                    offset_y,
+                    self.apply_gaussian,
+                    self.match_edges,
+                )
+            # Template matching needs only one rough CoM pass.
+            refine_twice = self.refine_twice and not self.use_template
+            for pass_index in range(2 if refine_twice else 1):
+                self.progress.emit(0, self.data.shape[0] * self.data.shape[1])
+                origins = get_origins(
+                    self.data,
+                    self.region,
+                    self.threshold,
+                    self.batch_rows,
+                    progress_callback=self.progress.emit,
+                    offset_x=offset_x,
+                    offset_y=offset_y,
+                    apply_gaussian=self.apply_gaussian,
+                )
+                if self.use_template:
+                    self.progress.emit(0, self.data.shape[0] * self.data.shape[1])
+                    rough = origins
+                    matched = match_origins(
+                        self.data,
+                        template,
+                        search_radius,
+                        *rough,
+                        apply_gaussian=self.apply_gaussian,
+                        match_edges=self.match_edges,
+                        batch_rows=self.batch_rows,
+                        progress_callback=self.progress.emit,
+                    )
+                    failed = ~np.isfinite(matched).all(axis=0)
+                    self.fallback_count = int(
+                        (failed & np.isfinite(rough).all(axis=0)).sum()
+                    )
+                    origins = tuple(np.where(failed, rough, matched))
+                if not all(np.isfinite(axis).all() for axis in origins):
+                    raise ValueError(
+                        "Some diffraction patterns have no valid detected center."
+                    )
+                if self.fit_plane:
+                    self.fitting.emit()
+                    origins = fit_origins_plane(origins)
+                if not all(np.isfinite(axis).all() for axis in origins):
+                    raise ValueError("The fitted diffraction centers are not finite.")
+                if refine_twice and pass_index == 0 and self.region is not None:
+                    x0, x1, y0, y1 = self.region
+                    offset_x = origins[0] - (x0 + x1 - 1) / 2
+                    offset_y = origins[1] - (y0 + y1 - 1) / 2
+            self.origins = origins
+        except Exception as exc:
+            logging.exception("Diffraction center calibration failed")
+            self.error = str(exc) or type(exc).__name__
+        finally:
+            self.data = None
+
+
+class DiffractionFrameCanvas(MainFrameCanvas):
+    def __init__(self, data, parent=None):
+        self.scan_position = (parent.R_size[0] // 2, parent.R_size[1] // 2)
+        self.center_offsetx = None
+        self.center_offsety = None
+        super().__init__(data, parent=parent)
+
+    def current_center_offset(self):
+        if self.scan_position is None or self.center_offsetx is None:
+            return 0.0, 0.0
+        y, x = self.scan_position
+        return self.center_offsetx[y, x], self.center_offsety[y, x]
+
+    def custom_auto_range(self):
+        if self.scan_position is None or self.center_offsetx is None:
+            super().custom_auto_range()
+            return
+        offset_x, offset_y = self.current_center_offset()
+        scale = self.parent().scale
+        super().custom_auto_range(
+            offset_x=offset_x * scale,
+            offset_y=offset_y * scale,
+        )
+
+    def clear_center_offsets(self):
+        self.center_offsetx = None
+        self.center_offsety = None
+        master = getattr(self.parent(), "master_handle", None)
+        if master is not None:
+            if getattr(master, "_spot_dialog", None) is not None:
+                master._spot_dialog.reject()
+            master.clear_diffraction_spots()
+        self.custom_auto_range()
 
 
 class DiffractionCanvas(PlotCanvas):
@@ -36,7 +352,11 @@ class DiffractionCanvas(PlotCanvas):
         }
         if "original_metadata" in img4d.keys():
             q_img["original_metadata"] = img4d["original_metadata"]
-        super().__init__(q_img, parent=parent)
+        super().__init__(
+            q_img,
+            parent=parent,
+            canvas_type=DiffractionFrameCanvas,
+        )
         self.pvmin = self.attribute.get("4dstem_pvmin", 0.1)
         self.pvmax = self.attribute.get("4dstem_pvmax", 99)
         self.canvas.update_img(
@@ -46,7 +366,32 @@ class DiffractionCanvas(PlotCanvas):
         self.master_handle = master_handle
         self.setWindowTitle("Diffraction")
 
+    def display_coordinates(self, x, y):
+        offset_x, offset_y = self.canvas.current_center_offset()
+        return x - offset_x * self.scale, y - offset_y * self.scale
+
+    def clean_up(self, selector=False, buttons=False, modes=False, status_bar=False):
+        if selector:
+            _reject_strain_dialog(getattr(self, "master_handle", None))
+        super().clean_up(
+            selector=selector, buttons=buttons, modes=modes, status_bar=status_bar
+        )
+        master = getattr(self, "master_handle", None)
+        dialog = getattr(master, "_spot_dialog", None)
+        if selector and dialog is not None:
+            dialog.reject()
+
     def closeEvent(self, event):
+        if (
+            self.master_handle._alignment_worker is not None
+            or getattr(self.master_handle, "_spot_worker", None) is not None
+        ):
+            self.statusBar.showMessage("Wait for diffraction analysis to finish.")
+            event.ignore()
+            return
+        if self.master_handle._spot_dialog is not None:
+            self.master_handle._spot_dialog.reject()
+        _reject_strain_dialog(self.master_handle)
         self.parent().preview_dict.pop(self.canvas.canvas_name, None)
         R_canvas_name = self.master_handle.R_canvas.canvas.canvas_name
         if R_canvas_name in self.parent().preview_dict:
@@ -56,6 +401,30 @@ class DiffractionCanvas(PlotCanvas):
             self.parent().preview_dict.pop(R_canvas_name, None)
         self.master_handle.teardown()
         self.master_handle = None  # Remove reference to master handle to allow garbage collection of the virtual image canvas if it's still open
+
+    def alignment_finished(self):
+        self.master_handle._alignment_finished()
+
+    def alignment_progress(self, completed, total):
+        if self.progressBar.maximum() != total:
+            self.progressBar.setRange(0, total)
+        self.progressBar.setValue(completed)
+        self.statusBar.showMessage(
+            f"Calculating diffraction centers: {completed}/{total} patterns"
+        )
+
+    def alignment_fitting(self):
+        self.progressBar.setRange(0, 0)
+        self.statusBar.showMessage("Fitting diffraction center planes...")
+
+    def spot_progress(self, completed, total):
+        self.progressBar.setValue(completed)
+        self.statusBar.showMessage(
+            f"Finding diffraction spots: {completed}/{total} patterns"
+        )
+
+    def spot_finished(self):
+        self.master_handle._spot_finished()
 
     def create_menubar(self):
         menubar = self.menuBar()
@@ -106,6 +475,22 @@ class DiffractionCanvas(PlotCanvas):
 
         # Analyze menu and actions
         analyze_menu = menubar.addMenu("&Analyze")
+        calibrate_center_action = QAction("Calibrate Center", self)
+        calibrate_center_action.triggered.connect(self.calibrate_center)
+        analyze_menu.addAction(calibrate_center_action)
+        find_spots_action = QAction("Find Diffraction Spots", self)
+        find_spots_action.triggered.connect(
+            lambda: self.master_handle.find_diffraction_spots()
+        )
+        analyze_menu.addAction(find_spots_action)
+        clear_spots_action = QAction("Clear Diffraction Spots", self)
+        clear_spots_action.triggered.connect(
+            lambda: self.master_handle.clear_diffraction_spots()
+        )
+        analyze_menu.addAction(clear_spots_action)
+        strain_action = QAction("Get Strain Map", self)
+        strain_action.triggered.connect(lambda: self.master_handle.get_strain_map())
+        analyze_menu.addAction(strain_action)
         setscale_action = QAction("Set Scale", self)
         setscale_action.triggered.connect(self.setscale)
         analyze_menu.addAction(setscale_action)
@@ -506,6 +891,10 @@ class DiffractionCanvas(PlotCanvas):
     def flip_vertical(self):
         self.master_handle.flip_vertical_Q()  # Call the method to flip the diffraction image vertically
 
+    def calibrate_center(self):
+        # Rectangle selector for the diffraction pattern center calibration
+        self.master_handle.align_diffraction_patterns()  # Call the method to align diffraction patterns and calibrate the center
+
 
 class VirtualImageCanvas(PlotCanvas):
     def __init__(self, img4d, master_handle, parent=None):
@@ -529,7 +918,22 @@ class VirtualImageCanvas(PlotCanvas):
         self.master_handle = master_handle
         self.setWindowTitle("Virtual Image")
 
+    def clean_up(self, selector=False, buttons=False, modes=False, status_bar=False):
+        if selector:
+            _reject_strain_dialog(getattr(self, "master_handle", None))
+        super().clean_up(
+            selector=selector, buttons=buttons, modes=modes, status_bar=status_bar
+        )
+
     def closeEvent(self, event):
+        if (
+            self.master_handle._alignment_worker is not None
+            or getattr(self.master_handle, "_spot_worker", None) is not None
+        ):
+            self.statusBar.showMessage("Wait for diffraction analysis to finish.")
+            event.ignore()
+            return
+        _reject_strain_dialog(self.master_handle)
         self.parent().preview_dict.pop(self.canvas.canvas_name, None)
         Q_canvas_name = self.master_handle.Q_canvas.canvas.canvas_name
         if Q_canvas_name in self.parent().preview_dict:
@@ -927,6 +1331,21 @@ class PlotCanvas4D:
         )
         self.Q_canvas = DiffractionCanvas(self.img4d, master_handle=self, parent=parent)
         self.worker = None
+        self._alignment_worker = None
+        self._spot_worker = None
+        self._spot_positions = None
+        self._spot_scores = None
+        self._spot_indices = None
+        self._spot_overlay = None
+        self._spot_dialog = None
+        self._spot_regions = None
+        self._spot_test_overlay = None
+        self._spot_test_active = False
+        self._spot_selectors = None
+        self._spot_mean = None
+        self._spot_settings = None
+        self._strain_dialog = None
+        self._strain_regions = None
 
         self.point_detector_diffraction()  # Initialize the point detector on the diffraction canvas
         self.point_detector_virtualimg()  # Initialize the point detector on the virtual image canvas
@@ -1016,10 +1435,14 @@ class PlotCanvas4D:
                         neighbor_patterns, axis=(0, 1)
                     )
 
+            self.Q_canvas.canvas.clear_center_offsets()
             self.update_point_detector_diffraction()  # Update diffraction canvas with new data
             self.update_point_detector_virtualimg()  # Update virtual image canvas with new data
 
     def remove_roi_Q(self, roi):
+        if self._spot_dialog is not None and roi in self.Q_canvas.canvas.selector:
+            self._spot_dialog.reject()
+            return
         if roi in self.Q_canvas.canvas.selector:
             self.Q_canvas.canvas.selector.remove(roi)
             self.Q_canvas.canvas.active_selector = None
@@ -1072,7 +1495,13 @@ class PlotCanvas4D:
         qx = pos.x() / self.Q_canvas.scale
         qy = pos.y() / self.Q_canvas.scale
         # Update the virtual image based on the new position in Q space
-        v_img_data = self.img_data[:, :, int(qy), int(qx)]
+        offsets = self._detector_offsets()
+        if offsets is None:
+            v_img_data = self.img_data[:, :, int(qy), int(qx)]
+        else:
+            v_img_data = shifted_point_detector(
+                self.img_data, int(qx), int(qy), *offsets
+            )
         if hasattr(v_img_data, "compute"):
             v_img_data = (
                 v_img_data.compute()
@@ -1115,14 +1544,37 @@ class PlotCanvas4D:
         x = pos.x() / self.R_canvas.scale
         y = pos.y() / self.R_canvas.scale
         # Update the diffraction image based on the new position in R space
-        q_img_data = self.img_data[int(y), int(x), :, :]
+        scan_y, scan_x = int(y), int(x)
+        q_img_data = self.img_data[scan_y, scan_x, :, :]
         if hasattr(q_img_data, "compute"):
             q_img_data = (
                 q_img_data.compute()
             )  # Compute the dask array if it's lazy-loaded
         pvmin = self.Q_canvas.pvmin
         pvmax = self.Q_canvas.pvmax
-        self.Q_canvas.canvas.update_img(q_img_data, pvmin=pvmin, pvmax=pvmax)
+        frame = self.Q_canvas.canvas
+        changed = frame.scan_position != (scan_y, scan_x)
+        old_offset = (
+            frame.current_center_offset()
+            if self._spot_dialog is not None and changed
+            else None
+        )
+        frame.scan_position = (scan_y, scan_x)
+        frame.update_img(q_img_data, pvmin=pvmin, pvmax=pvmax)
+        if old_offset is not None:
+            new_offset = frame.current_center_offset()
+            delta = (
+                QPointF(new_offset[0] - old_offset[0], new_offset[1] - old_offset[1])
+                * self.Q_canvas.scale
+            )
+            for roi in self._spot_selectors:
+                was_blocked = roi.blockSignals(True)
+                try:
+                    roi.setPos(roi.pos() + delta)
+                finally:
+                    roi.blockSignals(was_blocked)
+            self._update_spot_regions(self._spot_selectors, self._spot_dialog)
+        self._show_diffraction_spots()
 
     def rectangle_detector_virtualimg(self):
         # Add a rectangle ROI to the virtual image canvas at the center of the R space
@@ -1157,21 +1609,38 @@ class PlotCanvas4D:
         ]  # Assuming only one selector for rectangle detector
         pos = selector.pos()  # Get the top-left position of the rectangle ROI
         size = selector.size()  # Get the size of the rectangle ROI
-        x_start = int(pos.x() / self.R_canvas.scale)
-        y_start = int(pos.y() / self.R_canvas.scale)
+        x_start = max(0, int(pos.x() / self.R_canvas.scale))
+        y_start = max(0, int(pos.y() / self.R_canvas.scale))
         x_end = int((pos.x() + size.x()) / self.R_canvas.scale)
         y_end = int((pos.y() + size.y()) / self.R_canvas.scale)
+        if x_end <= x_start or y_end <= y_start:
+            if getattr(self, "_strain_dialog", None) is not None:
+                self._clear_strain_regions()
+            return
         # Update the diffraction image to be the mean of the selected region in R space
-        q_img_data = np.mean(
-            self.img_data[y_start:y_end, x_start:x_end, :, :], axis=(0, 1)
-        )
+        scan_data = self.img_data[y_start:y_end, x_start:x_end, :, :]
+        frame = self.Q_canvas.canvas
+        if frame.center_offsetx is None:
+            q_img_data = np.mean(scan_data, axis=(0, 1))
+        else:
+            q_img_data = shifted_diffraction_mean(
+                scan_data,
+                frame.center_offsetx[y_start:y_end, x_start:x_end],
+                frame.center_offsety[y_start:y_end, x_start:x_end],
+            )
         if hasattr(q_img_data, "compute"):
             q_img_data = (
                 q_img_data.compute()
             )  # Compute the dask array if it's lazy-loaded
         pvmin = self.Q_canvas.pvmin
         pvmax = self.Q_canvas.pvmax
+        if self._spot_dialog is not None:
+            self._spot_dialog.reject()
+        self.Q_canvas.canvas.scan_position = None
         self.Q_canvas.canvas.update_img(q_img_data, pvmin=pvmin, pvmax=pvmax)
+        self._show_diffraction_spots()
+        if getattr(self, "_strain_dialog", None) is not None:
+            self._show_strain_regions()
 
     def circle_detector_diffraction(self, function):
         # Add a resizable circle ROI to the diffraction canvas at the center of the Q space
@@ -1249,7 +1718,9 @@ class PlotCanvas4D:
             centers.append((x_center, y_center))
             radii.append(radius)
         mask = create_mask(self.Q_size, centers, radii, edge_blur=0)
-        self._start_virtual_worker(self.get_virtual_image_with_mask, mask)
+        self._start_virtual_worker(
+            self.get_virtual_image_with_mask, mask, self._detector_offsets()
+        )
 
     def annular_detector_diffraction(self, function):
         # Add a resizable annular ROI to the diffraction canvas at the center of the Q space
@@ -1286,9 +1757,21 @@ class PlotCanvas4D:
 
         selector.sigRemoveRequested.connect(lambda roi: self.remove_roi_Q(roi))
 
-    def get_virtual_image_with_mask(self, mask):
+    def _detector_offsets(self):
+        frame = self.Q_canvas.canvas
+        if frame.center_offsetx is None:
+            return None
+        reference_x, reference_y = frame.current_center_offset()
+        return (
+            frame.center_offsetx - reference_x,
+            frame.center_offsety - reference_y,
+        )
+
+    def get_virtual_image_with_mask(self, mask, offsets=None):
         # This method can be called to get the virtual image based on a custom mask
         # Use contraction to avoid allocating a full 4D temporary (img_data * mask).
+        if offsets is not None:
+            return shifted_detector_reduction(self.img_data, mask, *offsets)
         virtualimg = np.tensordot(self.img_data, mask, axes=([2, 3], [0, 1]))
         if hasattr(virtualimg, "compute"):
             virtualimg = (
@@ -1322,7 +1805,9 @@ class PlotCanvas4D:
         mask = self.get_annular_mask(
             self.Q_size, (x_center, y_center), inner_radius_px, outer_radius_px
         )
-        self._start_virtual_worker(self.get_virtual_image_with_mask, mask)
+        self._start_virtual_worker(
+            self.get_virtual_image_with_mask, mask, self._detector_offsets()
+        )
 
     def com(self):
         self.circle_detector_diffraction(lambda: self.update_com(signal="CoM"))
@@ -1365,7 +1850,12 @@ class PlotCanvas4D:
 
         # Calculate CoM with a separate thread
         self.worker = Worker(
-            self.calculate_com, self.img_data, (x_center, y_center), radius, mode=signal
+            self.calculate_com,
+            self.img_data,
+            (x_center, y_center),
+            radius,
+            mode=signal,
+            offsets=self._detector_offsets(),
         )
         self.R_canvas.toggle_progress_bar("ON")
         self.worker.finished.connect(lambda: self.R_canvas.toggle_progress_bar("OFF"))
@@ -1383,7 +1873,7 @@ class PlotCanvas4D:
             self.R_canvas.canvas.data_type = "Image"
         self.R_canvas.canvas.update_img(virtualimg)
 
-    def calculate_com(self, data, center, radius, mode="CoM"):
+    def calculate_com(self, data, center, radius, mode="CoM", offsets=None):
         x_center, y_center = center
         Q_size = data.shape[2], data.shape[3]
         fp_dtype = data.dtype if np.issubdtype(data.dtype, np.floating) else np.float32
@@ -1398,9 +1888,14 @@ class PlotCanvas4D:
         # Coord arrays match data dtype; bool*float = float so no upcast of data in tensordot.
         yy = np.arange(Q_size[0], dtype=fp_dtype)[:, None]  # axis=2
         xx = np.arange(Q_size[1], dtype=fp_dtype)[None, :]  # axis=3
-        mass = np.tensordot(data, mask, axes=([2, 3], [0, 1]))
-        com_y_num = np.tensordot(data, mask * yy, axes=([2, 3], [0, 1]))
-        com_x_num = np.tensordot(data, mask * xx, axes=([2, 3], [0, 1]))
+        if offsets is None:
+            mass = np.tensordot(data, mask, axes=([2, 3], [0, 1]))
+            com_y_num = np.tensordot(data, mask * yy, axes=([2, 3], [0, 1]))
+            com_x_num = np.tensordot(data, mask * xx, axes=([2, 3], [0, 1]))
+        else:
+            mass, com_x_num, com_y_num = shifted_detector_reduction(
+                data, mask, *offsets, moments=True
+            )
 
         # Avoid divide-by-zero
         eps = 1e-12
@@ -1462,6 +1957,7 @@ class PlotCanvas4D:
             (x_center, y_center),
             (inner_radius_px, outer_radius_px),
             mode=signal,
+            offsets=self._detector_offsets(),
         )
 
     def crop_R(self):
@@ -1477,6 +1973,7 @@ class PlotCanvas4D:
         y_end = round((pos.y() + size.y()) / self.R_canvas.scale)
         # Crop the 4D data in place
         self.img_data = self.img_data[y_start:y_end, x_start:x_end, :, :]
+        self.Q_canvas.canvas.clear_center_offsets()
         # Update the img4d dictionary to reflect the cropped data
         self.R_size = self.img_data.shape[0], self.img_data.shape[1]
         self.R_center = self.R_size[0] // 2, self.R_size[1] // 2
@@ -1518,6 +2015,7 @@ class PlotCanvas4D:
         y_end = round((pos.y() + size.y()) / self.Q_canvas.scale)
         # Crop the 4D data in place
         self.img_data = self.img_data[:, :, y_start:y_end, x_start:x_end]
+        self.Q_canvas.canvas.clear_center_offsets()
         # Update the img4d dictionary to reflect the cropped data
         self.Q_size = self.img_data.shape[2], self.img_data.shape[3]
         self.Q_center = self.Q_size[0] // 2, self.Q_size[1] // 2
@@ -1534,6 +2032,7 @@ class PlotCanvas4D:
             )  # Compute the dask array if it's lazy-loaded
         pvmin = self.Q_canvas.pvmin
         pvmax = self.Q_canvas.pvmax
+        self.Q_canvas.canvas.scan_position = self.R_center
         self.Q_canvas.canvas.update_img(q_img_data, pvmin=pvmin, pvmax=pvmax)
 
         # Update the process history
@@ -1551,6 +2050,7 @@ class PlotCanvas4D:
     def flip_horizontal_R(self):
         # This method can be called to flip the R image horizontally
         self.img_data = self.img_data[:, ::-1, :, :]
+        self.Q_canvas.canvas.clear_center_offsets()
         self.img4d["data"] = self.img_data
         # Update the virtual image canvas with the flipped data
         self.update_point_detector_diffraction()
@@ -1560,6 +2060,7 @@ class PlotCanvas4D:
     def flip_vertical_R(self):
         # This method can be called to flip the R image vertically
         self.img_data = self.img_data[::-1, :, :, :]
+        self.Q_canvas.canvas.clear_center_offsets()
         self.img4d["data"] = self.img_data
         # Update the virtual image canvas with the flipped data
         self.update_point_detector_diffraction()
@@ -1569,6 +2070,7 @@ class PlotCanvas4D:
     def flip_horizontal_Q(self):
         # This method can be called to flip the Q image horizontally
         self.img_data = self.img_data[:, :, :, ::-1]
+        self.Q_canvas.canvas.clear_center_offsets()
         self.img4d["data"] = self.img_data
         # Update the diffraction image canvas with the flipped data
         self.update_point_detector_virtualimg()
@@ -1578,11 +2080,783 @@ class PlotCanvas4D:
     def flip_vertical_Q(self):
         # This method can be called to flip the Q image vertically
         self.img_data = self.img_data[:, :, ::-1, :]
+        self.Q_canvas.canvas.clear_center_offsets()
         self.img4d["data"] = self.img_data
         # Update the diffraction image canvas with the flipped data
         self.update_point_detector_virtualimg()
         # Update the process history
         self.Q_canvas.update_metadata("Reciprocal space flipped vertically")
+
+    def clear_diffraction_spots(self):
+        _reject_strain_dialog(self)
+        self._spot_settings = None
+        self._spot_mean = None
+        if self._spot_overlay is not None:
+            self.Q_canvas.canvas.viewbox.removeItem(self._spot_overlay)
+        self._spot_overlay = None
+        self._spot_positions = None
+        self._spot_scores = None
+        self._spot_indices = None
+
+    def _show_diffraction_spots(self):
+        if self._spot_overlay is not None:
+            self.Q_canvas.canvas.viewbox.removeItem(self._spot_overlay)
+            self._spot_overlay = None
+        scan_position = self.Q_canvas.canvas.scan_position
+        if (
+            self._spot_dialog is not None
+            or self._spot_positions is None
+            or scan_position is None
+        ):
+            return
+        positions = self._spot_positions[scan_position]
+        positions = positions[np.isfinite(positions).all(axis=1)]
+        if len(positions):
+            coordinates = (positions + 0.5) * self.Q_canvas.scale
+            self._spot_overlay = pg.ScatterPlotItem(
+                x=coordinates[:, 0],
+                y=coordinates[:, 1],
+                size=7,
+                pen=pg.mkPen("y"),
+                brush=pg.mkBrush("y"),
+                pxMode=True,
+            )
+            self.Q_canvas.canvas.viewbox.addItem(self._spot_overlay)
+
+    def find_diffraction_spots(self):
+        frame = self.Q_canvas.canvas
+        _reject_strain_dialog(self)
+        if self._spot_dialog is not None:
+            self._spot_dialog.raise_()
+            return
+        if getattr(self, "_alignment_dialog", None) is not None:
+            QMessageBox.warning(
+                self.Q_canvas,
+                "Find Diffraction Spots",
+                "Finish center calibration first.",
+            )
+            return
+        if (
+            self._alignment_worker is not None
+            or self._spot_worker is not None
+            or (self.worker is not None and self.worker.isRunning())
+        ):
+            QMessageBox.warning(
+                self.Q_canvas,
+                "Find Diffraction Spots",
+                "Wait for the current calculation to finish.",
+            )
+            return
+        if frame.scan_position is None:
+            QMessageBox.warning(
+                self.Q_canvas,
+                "Find Diffraction Spots",
+                "Select a single scan position first.",
+            )
+            return
+        self.Q_canvas.clean_up(selector=True, buttons=True, modes=True, status_bar=True)
+        if self._spot_overlay is not None:
+            frame.viewbox.removeItem(self._spot_overlay)
+            self._spot_overlay = None
+        scale = self.Q_canvas.scale
+        center_x = self.Q_center[1] + frame.current_center_offset()[0] + 0.5
+        center_y = self.Q_center[0] + frame.current_center_offset()[1] + 0.5
+        radius = max(2, min(self.Q_size) * 0.03) * scale
+        bounds = QRectF(0, 0, self.Q_size[1] * scale, self.Q_size[0] * scale)
+        selectors = []
+        for dx, dy, color in (
+            (0.15 * self.Q_size[1], 0, "r"),
+            (0, 0.15 * self.Q_size[0], "g"),
+        ):
+            roi = pg.CircleROI(
+                [(center_x + dx) * scale - radius, (center_y + dy) * scale - radius],
+                radius=radius,
+                pen=pg.mkPen(color, width=3),
+                movable=True,
+                resizable=True,
+                maxBounds=bounds,
+            )
+            roi.addTranslateHandle([0.5, 0.5])
+            frame.viewbox.addItem(roi)
+            frame.selector.append(roi)
+            selectors.append(roi)
+
+        def synchronize(source):
+            target = selectors[1] if source is selectors[0] else selectors[0]
+            if target.size()[0] == source.size()[0]:
+                return
+            center = target.pos() + target.size() * 0.5
+            target.blockSignals(True)
+            try:
+                target.setSize(source.size())
+                target.setPos(center - target.size() * 0.5)
+            finally:
+                target.blockSignals(False)
+
+        for roi in selectors:
+            roi.sigRegionChanged.connect(synchronize)
+
+        dialog = FindDiffractionSpotsDialog(self.Q_canvas)
+        self._spot_dialog = dialog
+        self._spot_mean = None
+        self._spot_selectors = selectors
+        for roi in selectors:
+            roi.sigRegionChanged.connect(
+                lambda: self._update_spot_regions(selectors, dialog)
+            )
+        dialog.extent.valueChanged.connect(
+            lambda: self._update_spot_regions(selectors, dialog)
+        )
+        dialog.threshold.valueChanged.connect(self._clear_spot_test)
+        dialog.gaussian_check.toggled.connect(self._clear_spot_test)
+        dialog.edge_check.toggled.connect(self._clear_spot_test)
+        dialog.test_requested.connect(
+            lambda: self._test_spot_detection(selectors, dialog)
+        )
+        dialog.proceed_requested.connect(
+            lambda: self._proceed_spot_detection(selectors, dialog)
+        )
+        dialog.finished.connect(
+            lambda result: self._finish_spot_dialog(dialog, selectors)
+        )
+        self._update_spot_regions(selectors, dialog)
+        _block_canvas_actions(self)
+        dialog.show()
+        self.Q_canvas.statusBar.showMessage(
+            "Place the red circle on (1, 0) and the green circle on (0, 1)."
+        )
+
+    def _spot_parameters(self, selectors, extent):
+        frame = self.Q_canvas.canvas
+        if frame.scan_position is None or any(
+            roi not in frame.selector for roi in selectors
+        ):
+            raise ValueError("Select both basis spots at a single scan position.")
+        scale = self.Q_canvas.scale
+        offset_x, offset_y = frame.current_center_offset()
+        center = np.array([self.Q_center[1] + offset_x, self.Q_center[0] + offset_y])
+        vectors = []
+        for roi in selectors:
+            point = (roi.pos() + roi.size() * 0.5) / scale
+            vectors.append(np.array([point.x() - 0.5, point.y() - 0.5]) - center)
+        if abs(np.linalg.det(np.asarray(vectors))) < 1e-8:
+            raise ValueError("Select two non-collinear basis vectors.")
+        radius = selectors[0].size()[0] / (2 * scale)
+        if radius < 1:
+            raise ValueError("The fitting radius must be at least one pixel.")
+        vectors, indices = generate_vector_pattern(vectors[0], vectors[1], extent)
+        return center, vectors, indices, radius
+
+    def _clear_spot_test(self):
+        if self._spot_test_overlay is not None:
+            self.Q_canvas.canvas.viewbox.removeItem(self._spot_test_overlay)
+            self._spot_test_overlay = None
+        if self._spot_test_active:
+            self._spot_test_active = False
+            if self._spot_worker is None:
+                self.Q_canvas.statusBar.showMessage(
+                    "Test preview cleared; test again to see updated results."
+                )
+
+    def _update_spot_regions(self, selectors, dialog):
+        self._clear_spot_test()
+        if self._spot_regions is not None:
+            self.Q_canvas.canvas.viewbox.removeItem(self._spot_regions)
+            self._spot_regions = None
+        try:
+            center, vectors, _, radius = self._spot_parameters(
+                selectors, dialog.extent.value()
+            )
+        except ValueError:
+            return
+        points = (vectors + center + 0.5) * self.Q_canvas.scale
+        self._spot_regions = pg.ScatterPlotItem(
+            x=points[:, 0],
+            y=points[:, 1],
+            size=2 * radius * self.Q_canvas.scale,
+            symbol="o",
+            pen=pg.mkPen((100, 200, 255, 180), width=1),
+            brush=None,
+            pxMode=False,
+        )
+        self.Q_canvas.canvas.viewbox.addItem(self._spot_regions)
+
+    def _spot_template(self, radius, apply_gaussian, match_edges):
+        """Template cut from the average center disk of a sample of patterns."""
+        frame = self.Q_canvas.canvas
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        try:
+            if self._spot_mean is None:
+                offsets = _center_offsets(frame, self.img_data.shape[:2])
+                self._spot_mean = sampled_aligned_mean(self.img_data, *offsets)
+            return spot_template(
+                self._spot_mean,
+                radius,
+                frame.center_offsetx is not None,
+                apply_gaussian,
+                match_edges,
+            )
+        finally:
+            QApplication.restoreOverrideCursor()
+
+    def _test_spot_detection(self, selectors, dialog):
+        self._clear_spot_test()
+        try:
+            center, vectors, _, radius = self._spot_parameters(
+                selectors, dialog.extent.value()
+            )
+            gaussian = dialog.gaussian_check.isChecked()
+            edges = dialog.edge_check.isChecked()
+            positions, _ = find_diffraction_spots(
+                self.Q_canvas.canvas.current_img,
+                center,
+                vectors,
+                radius,
+                self._spot_template(radius, gaussian, edges),
+                dialog.threshold.value() / 100,
+                gaussian,
+                edges,
+            )
+        except ValueError as exc:
+            QMessageBox.warning(self.Q_canvas, "Find Diffraction Spots", str(exc))
+            return
+        positions = positions[np.isfinite(positions).all(axis=1)]
+        if len(positions):
+            points = (positions + 0.5) * self.Q_canvas.scale
+            self._spot_test_overlay = pg.ScatterPlotItem(
+                x=points[:, 0],
+                y=points[:, 1],
+                size=7,
+                pen=pg.mkPen("y"),
+                brush=pg.mkBrush("y"),
+                pxMode=True,
+            )
+            self.Q_canvas.canvas.viewbox.addItem(self._spot_test_overlay)
+        self._spot_test_active = True
+        self.Q_canvas.statusBar.showMessage(
+            f"Test: found {len(positions)} of {len(vectors)} predicted spots."
+        )
+
+    def _proceed_spot_detection(self, selectors, dialog):
+        if self._start_spot_worker(
+            selectors,
+            dialog.extent.value(),
+            dialog.threshold.value() / 100,
+            dialog.gaussian_check.isChecked(),
+            dialog.edge_check.isChecked(),
+        ):
+            dialog.accept()
+
+    def _finish_spot_dialog(self, dialog, selectors):
+        _restore_canvas_actions(self)
+        self._spot_dialog = None
+        self._spot_selectors = None
+        self._clear_spot_test()
+        if self._spot_regions is not None:
+            self.Q_canvas.canvas.viewbox.removeItem(self._spot_regions)
+            self._spot_regions = None
+        if any(roi in self.Q_canvas.canvas.selector for roi in selectors):
+            self.Q_canvas.point_detector()
+        self._show_diffraction_spots()
+        dialog.deleteLater()
+
+    def _start_spot_worker(
+        self,
+        selectors,
+        extent,
+        min_correlation=0.5,
+        apply_gaussian=False,
+        match_edges=False,
+    ):
+        frame = self.Q_canvas.canvas
+        try:
+            _, vectors, indices, radius = self._spot_parameters(selectors, extent)
+            template = self._spot_template(radius, apply_gaussian, match_edges)
+        except ValueError as exc:
+            QMessageBox.warning(self.Q_canvas, "Find Diffraction Spots", str(exc))
+            return False
+        offsets_x, offsets_y = _center_offsets(frame, self.img_data.shape[:2])
+        centers_x = offsets_x + self.Q_center[1]
+        centers_y = offsets_y + self.Q_center[0]
+        worker = DiffractionSpotWorker(
+            self.img_data,
+            centers_x,
+            centers_y,
+            vectors,
+            radius,
+            template,
+            min_correlation,
+            apply_gaussian,
+            match_edges,
+        )
+        worker.indices = indices
+        self._spot_worker = worker
+        total = self.img_data.shape[0] * self.img_data.shape[1]
+        self.Q_canvas.progressBar.setRange(0, total)
+        self.Q_canvas.progressBar.setValue(0)
+        self.Q_canvas.toggle_progress_bar("ON")
+        self.Q_canvas.statusBar.showMessage(
+            f"Finding diffraction spots: 0/{total} patterns"
+        )
+        self.Q_canvas.setEnabled(False)
+        self.R_canvas.setEnabled(False)
+        worker.progress.connect(self.Q_canvas.spot_progress)
+        worker.finished.connect(self.Q_canvas.spot_finished)
+        worker.start()
+        return True
+
+    def _spot_finished(self):
+        worker = self._spot_worker
+        self._spot_worker = None
+        self.Q_canvas.setEnabled(True)
+        self.R_canvas.setEnabled(True)
+        self.Q_canvas.toggle_progress_bar("OFF")
+        self.Q_canvas.progressBar.setRange(0, 0)
+        if worker.error is not None:
+            self.Q_canvas.statusBar.showMessage("Diffraction spot detection failed.")
+            QMessageBox.warning(self.Q_canvas, "Find Diffraction Spots", worker.error)
+        else:
+            self.clear_diffraction_spots()
+            self._spot_positions, self._spot_scores, self._spot_indices = (
+                worker.positions,
+                worker.scores,
+                worker.indices,
+            )
+            self._spot_settings = (
+                worker.vectors,
+                worker.radius,
+                worker.template,
+                worker.min_correlation,
+                worker.apply_gaussian,
+                worker.match_edges,
+            )
+            self._show_diffraction_spots()
+            self.Q_canvas.statusBar.showMessage("Diffraction spot detection complete.")
+        worker.deleteLater()
+
+    def get_strain_map(self):
+        if self._strain_dialog is not None:
+            self._strain_dialog.raise_()
+            return
+        if (
+            self._spot_dialog is not None
+            or getattr(self, "_alignment_dialog", None) is not None
+            or self._alignment_worker is not None
+            or self._spot_worker is not None
+            or (self.worker is not None and self.worker.isRunning())
+        ):
+            QMessageBox.warning(
+                self.Q_canvas, "Get Strain Map", "Finish the current operation first."
+            )
+            return
+        frame = self.Q_canvas.canvas
+        if self._spot_positions is None:
+            QMessageBox.warning(
+                self.Q_canvas,
+                "Get Strain Map",
+                'Run "Find Diffraction Spots" with "Find all" first.',
+            )
+            return
+
+        previous_position = frame.scan_position
+        self.Q_canvas.clean_up(selector=True, buttons=True, modes=True, status_bar=True)
+        self.R_canvas.clean_up(selector=True, buttons=True, modes=True, status_bar=True)
+        self.rectangle_detector_virtualimg()
+        dialog = StrainReferenceDialog(self.Q_canvas)
+        self._strain_dialog = dialog
+        dialog.proceed_requested.connect(lambda: self._proceed_strain_map(dialog))
+        dialog.finished.connect(
+            lambda result: self._finish_strain_dialog(dialog, previous_position)
+        )
+        self.update_rectangle_detector_virtualimg()
+        self.R_canvas.statusBar.showMessage("Select reference region")
+        _block_canvas_actions(self)
+        dialog.show()
+
+    def _strain_reference_region(self):
+        if not self.R_canvas.canvas.selector:
+            raise ValueError(
+                "The reference rectangle was removed. Cancel and start again."
+            )
+        selector = self.R_canvas.canvas.selector[0]
+        start = selector.pos() / self.R_canvas.scale
+        end = (selector.pos() + selector.size()) / self.R_canvas.scale
+        region = (
+            slice(max(0, int(start.y())), min(self.R_size[0], int(end.y()))),
+            slice(max(0, int(start.x())), min(self.R_size[1], int(end.x()))),
+        )
+        if any(part.stop <= part.start for part in region):
+            raise ValueError(
+                "The reference region must contain at least one scan position."
+            )
+        return region
+
+    def _show_strain_regions(self):
+        self._clear_strain_regions()
+        vectors, radius = self._spot_settings[:2]
+        scale = self.Q_canvas.scale
+        # The reference pattern is aligned to the pattern center.
+        points = (vectors + (self.Q_center[1], self.Q_center[0]) + 0.5) * scale
+        self._strain_regions = pg.ScatterPlotItem(
+            x=points[:, 0],
+            y=points[:, 1],
+            size=2 * radius * scale,
+            symbol="o",
+            pen=pg.mkPen((100, 200, 255, 180), width=1),
+            brush=None,
+            pxMode=False,
+        )
+        self.Q_canvas.canvas.viewbox.addItem(self._strain_regions)
+
+    def _clear_strain_regions(self):
+        if self._strain_regions is not None:
+            self.Q_canvas.canvas.viewbox.removeItem(self._strain_regions)
+            self._strain_regions = None
+
+    def _proceed_strain_map(self, dialog):
+        (vectors, radius, template, min_correlation, apply_gaussian, match_edges) = (
+            self._spot_settings
+        )
+        frame = self.Q_canvas.canvas
+        try:
+            region = self._strain_reference_region()
+            offsets_x, offsets_y = _center_offsets(frame, self.R_size)
+            QApplication.setOverrideCursor(Qt.WaitCursor)
+            try:
+                pattern = subpixel_shifted_diffraction_mean(
+                    self.img_data[region], offsets_x[region], offsets_y[region]
+                )
+            finally:
+                QApplication.restoreOverrideCursor()
+            reference_center = (self.Q_center[1], self.Q_center[0])
+            reference, _ = find_diffraction_spots(
+                pattern,
+                reference_center,
+                vectors,
+                radius,
+                template,
+                min_correlation,
+                apply_gaussian,
+                match_edges,
+            )
+            centers = np.stack(
+                (offsets_x + self.Q_center[1], offsets_y + self.Q_center[0]),
+                axis=-1,
+            )
+            strains = calculate_strain_maps(
+                self._spot_positions,
+                reference,
+                centers,
+                reference_center,
+                dialog.dp_rotation.value(),
+            )
+            if not np.isfinite(strains[0]).any():
+                raise ValueError(
+                    "No scan position shares two non-collinear spots with the reference. "
+                    "Choose another region or repeat spot detection."
+                )
+        except ValueError as exc:
+            QMessageBox.warning(self.R_canvas, "Get Strain Map", str(exc))
+            return
+        found = np.isfinite(reference).all(axis=1).sum()
+        dialog.accept()
+        self.R_canvas.display_gpa_result(
+            strains, dialog.strain_limit.value(), dialog.rotation_limit.value()
+        )
+        omega_name = self.R_canvas.canvas.canvas_name + "_oxy"
+        self.R_canvas.parent().preview_dict[omega_name].setWindowTitle(
+            "Omega (degrees)"
+        )
+        self.Q_canvas.statusBar.showMessage(
+            f"Strain map calculated with {found} reference spots."
+        )
+
+    def _finish_strain_dialog(self, dialog, previous_position):
+        _restore_canvas_actions(self)
+        self._strain_dialog = None
+        self._clear_strain_regions()
+        self.R_canvas.point_detector()
+        if previous_position is not None:
+            selector = self.R_canvas.canvas.selector[0]
+            y, x = previous_position
+            center = QPointF(x + 0.5, y + 0.5) * self.R_canvas.scale
+            selector.setPos(center - selector.size() * 0.5)
+        self.update_point_detector_virtualimg()
+        self.Q_canvas.point_detector()
+        self.R_canvas.statusBar.showMessage("Ready")
+        dialog.deleteLater()
+
+    def align_diffraction_patterns(self):
+        if self._alignment_worker is not None:
+            self.Q_canvas.statusBar.showMessage(
+                "Diffraction center calibration is already running."
+            )
+            return
+        if self.worker is not None and self.worker.isRunning():
+            QMessageBox.warning(
+                self.Q_canvas,
+                "Calibrate Center",
+                "Wait for the virtual image calculation to finish before calibrating.",
+            )
+            return
+        if getattr(self, "_alignment_dialog", None) is not None:
+            self._alignment_dialog.raise_()
+            return
+        self.Q_canvas.clean_up(selector=True, buttons=True, modes=True, status_bar=True)
+        self.Q_canvas.statusBar.showMessage(
+            "Drag the rectangle to select the diffraction pattern center."
+        )
+        x_range = self.Q_canvas.img_size[-1] * self.Q_canvas.scale
+        y_range = self.Q_canvas.img_size[-2] * self.Q_canvas.scale
+        x0 = self.Q_center[1] * self.Q_canvas.scale
+        y0 = self.Q_center[0] * self.Q_canvas.scale
+        width = 0.2 * x_range  # Default width as 20% of the x_range
+        height = 0.2 * y_range  # Default height as 20% of the y_range
+        selector = pg.RectROI(
+            [x0 - width / 2, y0 - height / 2],
+            [width, height],
+            pen=pg.mkPen("yellow", width=5),
+            movable=True,
+            rotatable=False,
+            resizable=True,
+            removable=True,
+            maxBounds=QRectF(0, 0, x_range, y_range),
+        )
+
+        self.Q_canvas.canvas.selector.append(selector)
+        self.Q_canvas._make_active_selector(selector)
+        self.Q_canvas.canvas.viewbox.addItem(selector)
+
+        dialog = AlignDiffractionDialog(scan_size=self.R_size, parent=self.Q_canvas)
+        self._alignment_dialog = dialog
+        self._alignment_selector = selector
+        self._alignment_crosshair = None
+        _block_canvas_actions(self)
+        dialog.finished.connect(
+            lambda result: self._finish_diffraction_alignment(dialog, selector, result)
+        )
+        dialog.show()
+
+    def _diffraction_refine_region(self, selector):
+        pos = selector.pos()
+        size = selector.size()
+        scale = self.Q_canvas.scale
+        return (
+            round(pos.x() / scale),
+            round((pos.x() + size.x()) / scale),
+            round(pos.y() / scale),
+            round((pos.y() + size.y()) / scale),
+        )
+
+    def test_diffraction_center(
+        self,
+        threshold,
+        apply_gaussian=False,
+        use_template=False,
+        match_edges=False,
+    ):
+        selector = self._alignment_selector
+        if selector not in self.Q_canvas.canvas.selector:
+            QMessageBox.warning(
+                self.Q_canvas,
+                "Calibrate Center",
+                "The calibration selection is no longer available.",
+            )
+            return
+        region = self._diffraction_refine_region(selector)
+        if region[0] >= region[1] or region[2] >= region[3]:
+            QMessageBox.warning(
+                self.Q_canvas, "Calibrate Center", "Select a non-empty region."
+            )
+            return
+        frame = self.Q_canvas.canvas
+        x, y = get_origin_single_dp(
+            frame.current_img,
+            refine_region=region,
+            threshold=threshold,
+            apply_gaussian=apply_gaussian,
+        )
+        fallback = False
+        if use_template and np.isfinite(x) and np.isfinite(y):
+            offset_x, offset_y = frame.center_offsetx, frame.center_offsety
+            template_region = region
+            if offset_x is not None:
+                current_x, current_y = frame.current_center_offset()
+                template_region = (
+                    region[0] - round(current_x),
+                    region[1] - round(current_x),
+                    region[2] - round(current_y),
+                    region[3] - round(current_y),
+                )
+            QApplication.setOverrideCursor(Qt.WaitCursor)
+            try:
+                template, search_radius = center_template(
+                    self.img_data,
+                    template_region,
+                    threshold,
+                    offset_x,
+                    offset_y,
+                    apply_gaussian,
+                    match_edges,
+                )
+                matched, _ = match_position(
+                    frame.current_img,
+                    template,
+                    (x, y),
+                    search_radius,
+                    apply_gaussian,
+                    match_edges,
+                )
+                fallback = not np.isfinite(matched).all()
+                if not fallback:
+                    x, y = matched
+            except ValueError as exc:
+                QMessageBox.warning(self.Q_canvas, "Calibrate Center", str(exc))
+                return
+            finally:
+                QApplication.restoreOverrideCursor()
+        if not np.isfinite(x) or not np.isfinite(y):
+            QMessageBox.warning(
+                self.Q_canvas, "Calibrate Center", "No center was detected."
+            )
+            return
+        self.Q_canvas.show_crosshair((x, y))
+        self._alignment_crosshair = self.Q_canvas.crosshair
+        note = " (template matching failed; center of mass)" if fallback else ""
+        self.Q_canvas.statusBar.showMessage(
+            f"Detected center: x={x:.2f}, y={y:.2f} px{note}"
+        )
+
+    def _finish_diffraction_alignment(self, dialog, selector, result):
+        _restore_canvas_actions(self)
+        self._alignment_dialog = None
+        self._alignment_selector = None
+        crosshair = getattr(self, "_alignment_crosshair", None)
+        if crosshair is not None and self.Q_canvas.crosshair is crosshair:
+            for line in crosshair:
+                self.Q_canvas.canvas.plot.removeItem(line)
+            self.Q_canvas.crosshair = None
+        self._alignment_crosshair = None
+        if result == QDialog.Accepted:
+            # if dialog.shift_dp:
+            #     QMessageBox.warning(
+            #         self.Q_canvas, "Calibrate Center",
+            #         "Shifting diffraction data is not implemented. Disable this option to calibrate the view.",
+            #     )
+            if self.worker is not None and self.worker.isRunning():
+                QMessageBox.warning(
+                    self.Q_canvas,
+                    "Calibrate Center",
+                    "Wait for the virtual image calculation to finish before calibrating.",
+                )
+            elif selector not in self.Q_canvas.canvas.selector:
+                QMessageBox.warning(
+                    self.Q_canvas,
+                    "Calibrate Center",
+                    "The calibration selection is no longer available.",
+                )
+            else:
+                region = self._diffraction_refine_region(selector)
+                if region[0] >= region[1] or region[2] >= region[3]:
+                    QMessageBox.warning(
+                        self.Q_canvas, "Calibrate Center", "Select a non-empty region."
+                    )
+                else:
+                    self._start_alignment_worker(
+                        region,
+                        dialog.threshold_value,
+                        dialog.batch_size_value,
+                        dialog.fit_plane,
+                        dialog.refine_twice,
+                        dialog.apply_gaussian,
+                        dialog.use_template,
+                        dialog.match_edges,
+                    )
+        if selector in self.Q_canvas.canvas.selector:
+            self.Q_canvas.point_detector()
+        if self._alignment_worker is None:
+            self.Q_canvas.statusBar.showMessage("Ready")
+        dialog.deleteLater()
+
+    def _start_alignment_worker(
+        self,
+        region,
+        threshold,
+        batch_rows,
+        fit_plane,
+        refine_twice=True,
+        apply_gaussian=False,
+        use_template=False,
+        match_edges=False,
+    ):
+        frame = self.Q_canvas.canvas
+        offset_x = frame.center_offsetx
+        offset_y = frame.center_offsety
+        if offset_x is not None:
+            reference_x, reference_y = frame.current_center_offset()
+            region = (
+                region[0] - round(reference_x),
+                region[1] - round(reference_x),
+                region[2] - round(reference_y),
+                region[3] - round(reference_y),
+            )
+        self._alignment_worker = DiffractionAlignmentWorker(
+            self.img_data,
+            region,
+            threshold,
+            batch_rows,
+            fit_plane,
+            offset_x,
+            offset_y,
+            refine_twice,
+            apply_gaussian,
+            use_template,
+            match_edges,
+        )
+        total = self.img_data.shape[0] * self.img_data.shape[1]
+        self.Q_canvas.progressBar.setRange(0, total)
+        self.Q_canvas.progressBar.setValue(0)
+        self.Q_canvas.toggle_progress_bar("ON")
+        self.Q_canvas.statusBar.showMessage(
+            f"Calculating diffraction centers: 0/{total} patterns"
+        )
+        self.Q_canvas.setEnabled(False)
+        self.R_canvas.setEnabled(False)
+        self._alignment_worker.progress.connect(self.Q_canvas.alignment_progress)
+        self._alignment_worker.fitting.connect(self.Q_canvas.alignment_fitting)
+        self._alignment_worker.finished.connect(self.Q_canvas.alignment_finished)
+        self._alignment_worker.start()
+
+    def _alignment_finished(self):
+        worker = self._alignment_worker
+        self._alignment_worker = None
+        self.Q_canvas.setEnabled(True)
+        self.R_canvas.setEnabled(True)
+        self.Q_canvas.toggle_progress_bar("OFF")
+        self.Q_canvas.progressBar.setRange(0, 0)
+        if worker.error is not None:
+            self.Q_canvas.statusBar.showMessage(
+                "Diffraction center calibration failed."
+            )
+            QMessageBox.warning(self.Q_canvas, "Calibrate Center", worker.error)
+        else:
+            origins_x, origins_y = worker.origins
+            self.clear_diffraction_spots()
+            q_height, q_width = self.Q_size
+            self.Q_canvas.canvas.center_offsetx = origins_x - q_width // 2
+            self.Q_canvas.canvas.center_offsety = origins_y - q_height // 2
+            if self.Q_canvas.canvas.scan_position is None:
+                self.update_rectangle_detector_virtualimg()
+            self.Q_canvas.canvas.custom_auto_range()
+            self.update_point_detector_diffraction()
+            message = "Diffraction center calibration complete."
+            if worker.fallback_count:
+                message += (
+                    f" Template matching failed for {worker.fallback_count} of "
+                    f"{origins_x.size} patterns; center of mass was used for them."
+                )
+            self.Q_canvas.statusBar.showMessage(message)
+        worker.deleteLater()
 
 
 # ================= 4D-STEM dataset saving ============================

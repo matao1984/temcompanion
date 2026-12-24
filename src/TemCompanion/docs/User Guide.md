@@ -204,13 +204,16 @@ This function allows the quick measurement of diffraction/FFT spots by dragging 
 
 To measure the diffraction patterns correctly, the center of the diffraction patterns needs to be defined. This can be done by clicking the "Define Center" or "Define Center with Two Points" button. The former allows to drag the circle ROI on the center spot of the diffraction pattern and then fit a CoM to define the center. The latter accepts two symmetric spots selected by the circle ROIs. The mid point of the two spots will be defined as the center.
 
+The crosshair and fitted circles are drawn at pixel centers. Fitted coordinates
+and measured distances remain in pixel-index coordinates.
+
 #### Line profile:
 
 Draw a line ROI on the image, and the intensity profile along the line will be extracted and plotted. The line position and length can be changed by dragging the end points. The start point and the end point are in yellow and blue, respectively. The width of the line can be changed by dragging the side handle, or clicking the "+" or "-" keys.
 
 #### Radial integration:
 
-Extract a radial integration profile from a center that can be defined by the circle ROI. Similar to the "Define Center" function, the center spot will be fitted with a CoM function with the circle ROI, whose diameter can be changed by dragging the side handle. This function can be useful for measuring complicated diffraction patterns for polycrystalline materials.
+Extract a radial integration profile from a center that can be defined by the circle ROI. Similar to the "Define Center" function, the center spot will be fitted with a CoM function with the circle ROI, whose diameter can be changed by dragging the side handle. The fitted circle is drawn at the selected pixel center. This function can be useful for measuring complicated diffraction patterns for polycrystalline materials.
 
 #### Geometric phase analysis (GPA)
 
@@ -575,6 +578,168 @@ Most functions are the same as those in the virtual image window, except for the
 - CoM: A draggable, resizable circular detector on the diffraction pattern for center-of-mass calculations. If CoM is selected, a complex image formed by $CoM_x + iCoM_y$ is displayed in the virtual image window in phase-magnitude mode: hue indicates CoM angle, and brightness indicates CoM magnitude. For iCoM or dCoM, integrated or differentiated CoM images are calculated. Due to computational cost, results are updated when "Apply" is clicked or ``ENTER`` is pressed.
 - DPC: Same as CoM, except the calculation uses an annular detector.
 
+#### 4.6.3 Calibrate center
+
+The center of the diffraction patterns can be calibrated if the center spots are visible, e.g., no beam stop was used in the acquisition. Calibration finds the center (x, y) of the direct beam disk in every
+diffraction pattern. The result is stored as an offset from the pixel
+``(width // 2, height // 2)``. All the patterns are then shifted with their calibrated centers appear at the pixel center. Two methods are available in the dialog: **Template matching (default)** and **(Center of mass)**. The **Test** button runs the selected method on the current pattern, without
+plane fitting, and marks the detected center with a crosshair.
+
+**Template matching** (default)
+
+1. **Rough alignment.** One center of mass pass (steps 1-4 above) is run on
+   every pattern.
+2. **Averaged pattern.** Up to about 400 patterns, evenly spread over the scan,
+   are shifted by their rough centers (with subpixel interpolation) and averaged.
+3. **Template.** In the averaged pattern, the center disk is the connected area
+   inside the selection box size that is brighter than halfway between the
+   maximum and the background. Its center of mass and area give the disk position
+   and radius. A square with a half-width of about 1.4 times the radius, centered
+   on the disk, is cut out as the template. One template is used for the whole
+   scan.
+4. **Matching.** The template is moved over each pattern around its rough center,
+   within one disk radius (at least 4 pixels). At each position the zero-mean
+   normalized cross-correlation between the template and the pattern is
+   calculated, so that overall brightness and a constant background have no
+   effect.
+5. **Subpixel peak.** The correlation map is interpolated with cubic splines
+   around its highest value to locate the peak in steps of 0.01 pixel. This step
+   size is not the accuracy, which depends on the noise and the disk shape.
+
+If template matching finds no clear correlation peak for a pattern, the center of
+mass result from the rough alignment is used for that pattern, and the status bar
+reports how many patterns did so. If the center of mass also finds nothing (no
+pixel above the threshold), the calibration stops with an error and no offsets
+are applied. Adjust the selection box or threshold and try again.
+
+With **Apply Gaussian filter before center detection** (checked by default), the
+data is smoothed for both the rough alignment and the matching.
+**Match edge images** applies an edge filter (gradient magnitude) and matches the edges of the patterns and the template instead of their intensities. It can be tried for disks with strongly uneven
+intensity, and is off by default.
+
+**Center of mass**
+
+1. Crop the pattern to the selection box. If the data was calibrated before, the
+   box is first moved by the existing offset, rounded to whole pixels.
+2. Optionally smooth the cropped region with a Gaussian (sigma 1 pixel).
+3. Mark the pixels above `mean + threshold × standard deviation` of the cropped
+   region (default threshold 1.5).
+4. Convert the marked pixels to binary array and take the center of mass.
+5. With **Refine centers for two passes** (checked by default), repeat the steps
+   with the box centered on the first-pass center of each pattern.
+
+Center of mass is fast, but uneven intensity inside the disk changes which pixels pass the
+threshold and can bias the center.
+
+**Plane fitting**
+
+If plane fitting is enabled (default), a plane is fitted by least squares to the x centers
+over the scan coordinates, and another to the y centers, and every center is
+replaced by the value of the plane. This suppresses pixel-to-pixel noise, but is
+only suitable when the true center drifts linearly across the scan. This is usually the case for the real world 4D-STEM datasets. The fitted plane is used as the real centers for each diffraction pattern.
+
+
+**Effect of center calibration**
+
+After calibration, the virtual image and any displayed rectangular diffraction
+average are recalculated using the new offsets.
+Detector shifts are rounded to the nearest pixel;
+pixels outside the recorded diffraction pattern contribute zero and do not
+wrap around. CoM/DPC calculations use coordinates relative to the shifted
+detector. Rectangular scan selections display the average of the aligned
+diffraction patterns, with missing edge pixels contributing zero to the average.
+These calculations do not modify the underlying 4D data. Cropping, flipping,
+or correcting bad pixels clears the calibration.
+
+#### Strain mapping
+
+The crystal strain can be calculated by measuring the diffraction spots and comparing with a known reference. Let $\vb*{g}_i$ be the position of spot $i$ in the
+reference pattern and $\vb*{g}'_i$ its position at one scan position. The two are related by
+a $2 \times 2$ matrix $M$ (Affine transformation matrix):
+
+$$\vb*{g}'_i = M \vb*{g}_i$$
+
+where
+
+$$
+M = \mqty(a_{11} & a_{12} \\ a_{21} & a_{22})
+$$
+
+The diagonal terms $a_{11}$ and $a_{22}$ control scaling, while the off-diagonal terms $a_{12}$ and $a_{21}$ control rotation and shear.
+
+When multiple diffraction spots are found, $M$ is fitted by least squares:
+
+$$M = \arg\min_{M} \sum_i \left\| \vb*{g}'_i - M \vb*{g}_i \right\|^2$$
+
+With the spot vectors as the columns of the matrices $G$ and $G'$, the solution
+is:
+
+$$M = G' G^T \left( G G^T \right)^{-1}$$
+
+Diffraction spots are reciprocal vectors, so the real-space deformation gradient $F$ is:
+
+$$F = \left( M^{-1} \right)^T$$
+
+To extract the scaling and rotation terms from the deformation gradient $F$, **Polar decomposition** is used:
+
+$$F = R U, \qquad
+R = \mqty(\cos\theta & -\sin\theta \\ \sin\theta & \cos\theta), \qquad
+\theta = \operatorname{atan2}\left( F_{21} - F_{12},\; F_{11} + F_{22} \right)$$
+
+$$U = R^T F$$
+
+Then the **Strain tensor** is calculated as:
+
+$$
+E = \mqty(\varepsilon_{11} & \varepsilon_{12} \\ \varepsilon_{21} & \varepsilon_{22}) = U - I
+$$
+
+$$\varepsilon_{xx} = \varepsilon_{11}, \qquad
+\varepsilon_{yy} = \varepsilon_{22}, \qquad
+\varepsilon_{xy} = \varepsilon_{12} = \varepsilon_{21}$$
+
+The rotation term can be extracted from $R$:
+
+$$\omega = \atan2(\frac{r_{21}}{r_{11}})$$
+
+If there is an angle offset between the diffraction patterns and the scan direction, $E$ must be rotated back to the scan coordinates:
+
+$$\mqty(\varepsilon_{11} & \varepsilon_{12} \\ \varepsilon_{21} & \varepsilon_{22})
+= C^T \left( U - I \right) C, \qquad
+C = \mqty(\cos\phi & -\sin\phi \\ \sin\phi & \cos\phi)$$
+
+$\phi$ is defined as a counter-clockwise rotation from the scan coordinates to diffraction coordinates.
+
+The strain analysis should follow this workflow:
+
+1. **Calibrate center.** Without center calibration, the pattern center (Qx//2, Qy//2) is used for spot finding and strain calculation.
+
+2. **Find spots.** Define two basis vectors by dragging the red circle (1, 0) and the green circle (0, 1) over. The outlined circles show the predicted fitting regions for the diffraction spots. Set the index extent in the dialog to include more fitting regions. Set the minimum correlation to reject really weak spots so the peak searching remains high confidence level.
+Click **Test current pattern** to preview detected spots as yellow dots without
+changing saved results. Click **Find all** to analyze every scan position in the background. Yellow dots then show detected spots for the selected scan position; the overlay is hidden for a rectangular
+scan selection. Use **Analyze → Clear Diffraction Spots** to remove the results.
+
+Spot positions are refined by template matching. The template is the center disk of the
+pattern averaged over up to 400 scan positions (aligned first if the center is
+calibrated), cut out as a square about 1.4 times the disk radius (limited by the
+circle radius). The same template is used for all spots and scan positions, so
+the circles should be large enough to cover a disk, but not so large to exclude neighboring spots.
+The template is then matched within the circle using normalized cross-correlation, and the peak is located to a fraction of a pixel. A spot is reported as undetected if the correlation is below **Minimum correlation** (default 0.50; 1 is a perfect match).
+
+The optional **Apply Gaussian filter** (sigma 1 pixel) and **Match edge images**
+options apply to the matching only. Both are off by default. These checks may reject noise peaks and isolated hot pixels. Adjust the minimum correlation and vector radius for the data, and inspect the results.
+
+3. **Get Strain Map.** Drag or resize the rectangle on the virtual image to choose an unstrained
+reference region. The diffraction panel shows the average pattern of that
+region with the same fitting circles and detection settings as spot finding.
+For the reference, each pattern in the region is shifted by its exact subpixel
+center offset (linear interpolation) before averaging, so all centers coincide
+at (Qx//2, Qy//2). Press **Proceed** to locate the reference spots and calculate the strain maps.
+
+Set **Diffraction pattern rotation** to the angle, in degrees, from the scan
+coordinates to the diffraction pattern coordinates. With y pointing down, a positive angle is counterclockwise. The **display limit** fields set the symmetric color limits (default
+±0.1 for strains and ±2° for rotation); they can also be changed in each map's
+image settings.
 
 ## 5. Batch Convert
 

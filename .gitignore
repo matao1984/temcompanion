@@ -58,6 +58,8 @@ dist/*.zip
 # Debug
 bak
 bak/*.*
+tests/
+tests/*
 Test data/
 Test data/*
 

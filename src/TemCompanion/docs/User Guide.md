@@ -667,20 +667,21 @@ $$
 
 The diagonal terms $a_{11}$ and $a_{22}$ control scaling, while the off-diagonal terms $a_{12}$ and $a_{21}$ control rotation and shear.
 
+To solve $M$, we need at least two **non-colinear** vectors $\vb*{g}_0 (x_0, y_0)$, $\vb*{g}_1 (x_1, y_1)$, and their positions in the scan position $\vb*{g}'_0 (x'_0, y'_0)$, $\vb*{g}'_1 (x'_1, y'_1)$. The exact solution is:
+
+$$M = G' G^T \left( G G^T \right)^{-1}, \qquad
+G = \mqty(x_0 & x_1 \\ y_0 & y_1), \qquad G' = \mqty(x'_0 & x'_1 \\ y'_0 & y'_1)$$
+
 When multiple diffraction spots are found, $M$ is fitted by least squares:
 
 $$M = \arg\min_{M} \sum_i \left\| \vb*{g}'_i - M \vb*{g}_i \right\|^2$$
 
-With the spot vectors as the columns of the matrices $G$ and $G'$, the solution
-is:
-
-$$M = G' G^T \left( G G^T \right)^{-1}$$
 
 Diffraction spots are reciprocal vectors, so the real-space deformation gradient $F$ is:
 
 $$F = \left( M^{-1} \right)^T$$
 
-To extract the scaling and rotation terms from the deformation gradient $F$, **Polar decomposition** is used:
+To extract the scaling and rotation terms from the deformation gradient $F$, **polar decomposition** is used:
 
 $$F = R U, \qquad
 R = \mqty(\cos\theta & -\sin\theta \\ \sin\theta & \cos\theta), \qquad

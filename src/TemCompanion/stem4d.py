@@ -35,12 +35,13 @@ from .stem4d_functions import (
     find_diffraction_spots_batch,
     center_template,
     match_origins,
-    match_position,
-    sampled_aligned_mean,
+    make_template,
     spot_template,
+    dipped_spot_template,
     calculate_strain_maps,
     shifted_detector_reduction,
     shifted_diffraction_mean,
+    sigmoid_probe_template,
     subpixel_shifted_diffraction_mean,
     shifted_point_detector,
 )
@@ -102,6 +103,7 @@ class DiffractionSpotWorker(QThread):
         apply_gaussian=False,
         match_edges=False,
         max_workers=None,
+        use_dipped=False,
     ):
         super().__init__()
         self.data = data
@@ -112,6 +114,7 @@ class DiffractionSpotWorker(QThread):
         self.min_correlation = min_correlation
         self.apply_gaussian = apply_gaussian
         self.match_edges = match_edges
+        self.use_dipped = use_dipped
         self.max_workers = max_workers
         self.positions = None
         self.scores = None
@@ -155,6 +158,7 @@ class DiffractionSpotWorker(QThread):
                     self.min_correlation,
                     self.apply_gaussian,
                     self.match_edges,
+                    self.use_dipped,
                 )
 
             completed = 0
@@ -212,10 +216,11 @@ class DiffractionAlignmentWorker(QThread):
         fit_plane,
         offset_x=None,
         offset_y=None,
-        refine_twice=True,
         apply_gaussian=False,
-        use_template=False,
+        use_sigmoid=False,
         match_edges=False,
+        synthetic_probe=False,
+        synthetic_radius=None,
     ):
         super().__init__()
         self.data = data
@@ -225,72 +230,68 @@ class DiffractionAlignmentWorker(QThread):
         self.fit_plane = fit_plane
         self.offset_x = offset_x
         self.offset_y = offset_y
-        self.refine_twice = refine_twice
         self.apply_gaussian = apply_gaussian
-        self.use_template = use_template
+        self.use_sigmoid = use_sigmoid
         self.match_edges = match_edges
+        self.synthetic_probe = synthetic_probe
+        self.synthetic_radius = synthetic_radius
         self.origins = None
+        self.probe = None
+        self.probe_radius = None
         self.error = None
         self.fallback_count = 0  # patterns using CoM after a failed match
 
     def run(self):
         try:
-            offset_x, offset_y = self.offset_x, self.offset_y
-            if self.use_template:
-                template, search_radius = center_template(
-                    self.data,
-                    self.region,
-                    self.threshold,
-                    offset_x,
-                    offset_y,
-                    self.apply_gaussian,
-                    self.match_edges,
+            self.progress.emit(0, self.data.shape[0] * self.data.shape[1])
+            rough = get_origins(
+                self.data,
+                self.region,
+                self.threshold,
+                self.batch_rows,
+                progress_callback=self.progress.emit,
+                offset_x=self.offset_x,
+                offset_y=self.offset_y,
+                apply_gaussian=self.apply_gaussian,
+            )
+            if not all(np.isfinite(axis).all() for axis in rough):
+                raise ValueError(
+                    "Some diffraction patterns have no valid detected center."
                 )
-            # Template matching needs only one rough CoM pass.
-            refine_twice = self.refine_twice and not self.use_template
-            for pass_index in range(2 if refine_twice else 1):
-                self.progress.emit(0, self.data.shape[0] * self.data.shape[1])
-                origins = get_origins(
-                    self.data,
-                    self.region,
-                    self.threshold,
-                    self.batch_rows,
-                    progress_callback=self.progress.emit,
-                    offset_x=offset_x,
-                    offset_y=offset_y,
-                    apply_gaussian=self.apply_gaussian,
-                )
-                if self.use_template:
-                    self.progress.emit(0, self.data.shape[0] * self.data.shape[1])
-                    rough = origins
-                    matched = match_origins(
-                        self.data,
-                        template,
-                        search_radius,
-                        *rough,
-                        apply_gaussian=self.apply_gaussian,
-                        match_edges=self.match_edges,
-                        batch_rows=self.batch_rows,
-                        progress_callback=self.progress.emit,
-                    )
-                    failed = ~np.isfinite(matched).all(axis=0)
-                    self.fallback_count = int(
-                        (failed & np.isfinite(rough).all(axis=0)).sum()
-                    )
-                    origins = tuple(np.where(failed, rough, matched))
-                if not all(np.isfinite(axis).all() for axis in origins):
-                    raise ValueError(
-                        "Some diffraction patterns have no valid detected center."
-                    )
-                if self.fit_plane:
-                    self.fitting.emit()
-                    origins = fit_origins_plane(origins)
-                if not all(np.isfinite(axis).all() for axis in origins):
-                    raise ValueError("The fitted diffraction centers are not finite.")
-                if refine_twice and pass_index == 0 and self.region is not None:
-                    x0, x1, y0, y1 = self.region
-                    offset_x = origins[0] - (x0 + x1 - 1) / 2
-                    offset_y = origins[1] - (y0 + y1 - 1) / 2
+            template, search_radius, self.probe, self.probe_radius = center_template(
+                self.data,
+                self.region,
+                self.threshold,
+                self.offset_x,
+                self.offset_y,
+                self.apply_gaussian,
+                match_edges=self.match_edges,
+                use_sigmoid=self.use_sigmoid,
+                origins=rough,
+                synthetic_probe=self.synthetic_probe,
+                synthetic_radius=self.synthetic_radius,
+            )
+            matched = match_origins(
+                self.data,
+                template,
+                search_radius,
+                *rough,
+                apply_gaussian=self.apply_gaussian,
+                match_edges=self.match_edges,
+                batch_rows=self.batch_rows,
+                progress_callback=self.progress.emit,
+            )
+            failed = ~np.isfinite(matched).all(axis=0)
+            self.fallback_count = int(failed.sum())
+            origins = tuple(
+                np.where(failed, rough_axis, matched_axis)
+                for rough_axis, matched_axis in zip(rough, matched)
+            )
+            if self.fit_plane:
+                self.fitting.emit()
+                origins = fit_origins_plane(origins)
+            if not all(np.isfinite(axis).all() for axis in origins):
+                raise ValueError("The fitted diffraction centers are not finite.")
             self.origins = origins
         except Exception as exc:
             logging.exception("Diffraction center calibration failed")
@@ -304,6 +305,8 @@ class DiffractionFrameCanvas(MainFrameCanvas):
         self.scan_position = (parent.R_size[0] // 2, parent.R_size[1] // 2)
         self.center_offsetx = None
         self.center_offsety = None
+        self.center_probe = None
+        self.center_probe_radius = None
         super().__init__(data, parent=parent)
 
     def current_center_offset(self):
@@ -319,13 +322,15 @@ class DiffractionFrameCanvas(MainFrameCanvas):
         offset_x, offset_y = self.current_center_offset()
         scale = self.parent().scale
         super().custom_auto_range(
-            offset_x=offset_x * scale,
-            offset_y=offset_y * scale,
+            offset_x=np.rint(offset_x) * scale,
+            offset_y=np.rint(offset_y) * scale,
         )
 
     def clear_center_offsets(self):
         self.center_offsetx = None
         self.center_offsety = None
+        self.center_probe = None
+        self.center_probe_radius = None
         master = getattr(self.parent(), "master_handle", None)
         if master is not None:
             if getattr(master, "_spot_dialog", None) is not None:
@@ -1582,11 +1587,10 @@ class PlotCanvas4D:
         y_range = self.R_canvas.img_size[-2] * self.R_canvas.scale
         x0 = self.R_center[1] * self.R_canvas.scale
         y0 = self.R_center[0] * self.R_canvas.scale
-        width = 0.2 * x_range  # Default width as 20% of the x_range
-        height = 0.2 * y_range  # Default height as 20% of the y_range
+        size = 0.2 * min(x_range, y_range)
         selector = pg.RectROI(
-            [x0 - width / 2, y0 - height / 2],
-            [width, height],
+            [x0 - size / 2, y0 - size / 2],
+            [size, size],
             pen=pg.mkPen("yellow", width=5),
             movable=True,
             rotatable=False,
@@ -1739,6 +1743,7 @@ class PlotCanvas4D:
             rotatable=False,
             resizable=True,
             removable=True,
+            aspectLocked=True,
             maxBounds=QRectF(0, 0, x_range, y_range),
         )
         self.Q_canvas.canvas.selector.append(selector)
@@ -2209,6 +2214,7 @@ class PlotCanvas4D:
         )
         dialog.threshold.valueChanged.connect(self._clear_spot_test)
         dialog.gaussian_check.toggled.connect(self._clear_spot_test)
+        dialog.dipped_check.toggled.connect(self._clear_spot_test)
         dialog.edge_check.toggled.connect(self._clear_spot_test)
         dialog.test_requested.connect(
             lambda: self._test_spot_detection(selectors, dialog)
@@ -2281,14 +2287,36 @@ class PlotCanvas4D:
         )
         self.Q_canvas.canvas.viewbox.addItem(self._spot_regions)
 
-    def _spot_template(self, radius, apply_gaussian, match_edges):
-        """Template cut from the average center disk of a sample of patterns."""
+    def _spot_template(self, radius, apply_gaussian, use_dipped, match_edges=False):
+        """Template cut from the average center disk of all patterns."""
         frame = self.Q_canvas.canvas
         QApplication.setOverrideCursor(Qt.WaitCursor)
         try:
+            probe = getattr(frame, "center_probe", None)
+            if probe is not None:
+                if use_dipped:
+                    return sigmoid_probe_template(probe, frame.center_probe_radius)
+                center = (probe.shape[1] // 2, probe.shape[0] // 2)
+                half = min(
+                    max(
+                        3,
+                        int(np.ceil(1.4 * min(radius, frame.center_probe_radius))) + 1,
+                    ),
+                    *center,
+                )
+                return make_template(probe, center, half, apply_gaussian, match_edges)
             if self._spot_mean is None:
                 offsets = _center_offsets(frame, self.img_data.shape[:2])
-                self._spot_mean = sampled_aligned_mean(self.img_data, *offsets)
+                self._spot_mean = subpixel_shifted_diffraction_mean(
+                    self.img_data, *offsets
+                )
+            if use_dipped:
+                return dipped_spot_template(
+                    self._spot_mean,
+                    radius,
+                    frame.center_offsetx is not None,
+                    apply_gaussian,
+                )
             return spot_template(
                 self._spot_mean,
                 radius,
@@ -2306,16 +2334,18 @@ class PlotCanvas4D:
                 selectors, dialog.extent.value()
             )
             gaussian = dialog.gaussian_check.isChecked()
-            edges = dialog.edge_check.isChecked()
+            use_dipped = dialog.dipped_check.isChecked()
+            match_edges = dialog.edge_check.isChecked()
             positions, _ = find_diffraction_spots(
                 self.Q_canvas.canvas.current_img,
                 center,
                 vectors,
                 radius,
-                self._spot_template(radius, gaussian, edges),
+                self._spot_template(radius, gaussian, use_dipped, match_edges),
                 dialog.threshold.value() / 100,
                 gaussian,
-                edges,
+                match_edges,
+                use_dipped=use_dipped,
             )
         except ValueError as exc:
             QMessageBox.warning(self.Q_canvas, "Find Diffraction Spots", str(exc))
@@ -2343,6 +2373,7 @@ class PlotCanvas4D:
             dialog.extent.value(),
             dialog.threshold.value() / 100,
             dialog.gaussian_check.isChecked(),
+            dialog.dipped_check.isChecked(),
             dialog.edge_check.isChecked(),
         ):
             dialog.accept()
@@ -2366,12 +2397,15 @@ class PlotCanvas4D:
         extent,
         min_correlation=0.5,
         apply_gaussian=False,
+        use_dipped=False,
         match_edges=False,
     ):
         frame = self.Q_canvas.canvas
         try:
             _, vectors, indices, radius = self._spot_parameters(selectors, extent)
-            template = self._spot_template(radius, apply_gaussian, match_edges)
+            template = self._spot_template(
+                radius, apply_gaussian, use_dipped, match_edges
+            )
         except ValueError as exc:
             QMessageBox.warning(self.Q_canvas, "Find Diffraction Spots", str(exc))
             return False
@@ -2388,6 +2422,7 @@ class PlotCanvas4D:
             min_correlation,
             apply_gaussian,
             match_edges,
+            use_dipped=use_dipped,
         )
         worker.indices = indices
         self._spot_worker = worker
@@ -2428,6 +2463,7 @@ class PlotCanvas4D:
                 worker.template,
                 worker.min_correlation,
                 worker.apply_gaussian,
+                worker.use_dipped,
                 worker.match_edges,
             )
             self._show_diffraction_spots()
@@ -2514,9 +2550,15 @@ class PlotCanvas4D:
             self._strain_regions = None
 
     def _proceed_strain_map(self, dialog):
-        (vectors, radius, template, min_correlation, apply_gaussian, match_edges) = (
-            self._spot_settings
-        )
+        (
+            vectors,
+            radius,
+            template,
+            min_correlation,
+            apply_gaussian,
+            use_dipped,
+            match_edges,
+        ) = self._spot_settings
         frame = self.Q_canvas.canvas
         try:
             region = self._strain_reference_region()
@@ -2538,6 +2580,7 @@ class PlotCanvas4D:
                 min_correlation,
                 apply_gaussian,
                 match_edges,
+                use_dipped=use_dipped,
             )
             centers = np.stack(
                 (offsets_x + self.Q_center[1], offsets_y + self.Q_center[0]),
@@ -2604,22 +2647,22 @@ class PlotCanvas4D:
             return
         self.Q_canvas.clean_up(selector=True, buttons=True, modes=True, status_bar=True)
         self.Q_canvas.statusBar.showMessage(
-            "Drag the rectangle to select the diffraction pattern center."
+            "Drag the square to select the diffraction pattern center."
         )
         x_range = self.Q_canvas.img_size[-1] * self.Q_canvas.scale
         y_range = self.Q_canvas.img_size[-2] * self.Q_canvas.scale
         x0 = self.Q_center[1] * self.Q_canvas.scale
         y0 = self.Q_center[0] * self.Q_canvas.scale
-        width = 0.2 * x_range  # Default width as 20% of the x_range
-        height = 0.2 * y_range  # Default height as 20% of the y_range
+        size = 0.1 * min(x_range, y_range)
         selector = pg.RectROI(
-            [x0 - width / 2, y0 - height / 2],
-            [width, height],
+            [x0 - size / 2, y0 - size / 2],
+            [size, size],
             pen=pg.mkPen("yellow", width=5),
             movable=True,
             rotatable=False,
             resizable=True,
             removable=True,
+            aspectLocked=True,
             maxBounds=QRectF(0, 0, x_range, y_range),
         )
 
@@ -2652,8 +2695,6 @@ class PlotCanvas4D:
         self,
         threshold,
         apply_gaussian=False,
-        use_template=False,
-        match_edges=False,
     ):
         selector = self._alignment_selector
         if selector not in self.Q_canvas.canvas.selector:
@@ -2676,45 +2717,6 @@ class PlotCanvas4D:
             threshold=threshold,
             apply_gaussian=apply_gaussian,
         )
-        fallback = False
-        if use_template and np.isfinite(x) and np.isfinite(y):
-            offset_x, offset_y = frame.center_offsetx, frame.center_offsety
-            template_region = region
-            if offset_x is not None:
-                current_x, current_y = frame.current_center_offset()
-                template_region = (
-                    region[0] - round(current_x),
-                    region[1] - round(current_x),
-                    region[2] - round(current_y),
-                    region[3] - round(current_y),
-                )
-            QApplication.setOverrideCursor(Qt.WaitCursor)
-            try:
-                template, search_radius = center_template(
-                    self.img_data,
-                    template_region,
-                    threshold,
-                    offset_x,
-                    offset_y,
-                    apply_gaussian,
-                    match_edges,
-                )
-                matched, _ = match_position(
-                    frame.current_img,
-                    template,
-                    (x, y),
-                    search_radius,
-                    apply_gaussian,
-                    match_edges,
-                )
-                fallback = not np.isfinite(matched).all()
-                if not fallback:
-                    x, y = matched
-            except ValueError as exc:
-                QMessageBox.warning(self.Q_canvas, "Calibrate Center", str(exc))
-                return
-            finally:
-                QApplication.restoreOverrideCursor()
         if not np.isfinite(x) or not np.isfinite(y):
             QMessageBox.warning(
                 self.Q_canvas, "Calibrate Center", "No center was detected."
@@ -2722,9 +2724,8 @@ class PlotCanvas4D:
             return
         self.Q_canvas.show_crosshair((x, y))
         self._alignment_crosshair = self.Q_canvas.crosshair
-        note = " (template matching failed; center of mass)" if fallback else ""
         self.Q_canvas.statusBar.showMessage(
-            f"Detected center: x={x:.2f}, y={y:.2f} px{note}"
+            f"Rough CoM center: x={x:.2f}, y={y:.2f} px"
         )
 
     def _finish_diffraction_alignment(self, dialog, selector, result):
@@ -2767,10 +2768,11 @@ class PlotCanvas4D:
                         dialog.threshold_value,
                         dialog.batch_size_value,
                         dialog.fit_plane,
-                        dialog.refine_twice,
                         dialog.apply_gaussian,
-                        dialog.use_template,
+                        dialog.use_sigmoid,
                         dialog.match_edges,
+                        dialog.use_synthetic,
+                        dialog.synthetic_radius_value,
                     )
         if selector in self.Q_canvas.canvas.selector:
             self.Q_canvas.point_detector()
@@ -2784,10 +2786,11 @@ class PlotCanvas4D:
         threshold,
         batch_rows,
         fit_plane,
-        refine_twice=True,
         apply_gaussian=False,
-        use_template=False,
+        use_sigmoid=False,
         match_edges=False,
+        synthetic_probe=False,
+        synthetic_radius=None,
     ):
         frame = self.Q_canvas.canvas
         offset_x = frame.center_offsetx
@@ -2808,10 +2811,11 @@ class PlotCanvas4D:
             fit_plane,
             offset_x,
             offset_y,
-            refine_twice,
             apply_gaussian,
-            use_template,
+            use_sigmoid,
             match_edges,
+            synthetic_probe,
+            synthetic_radius,
         )
         total = self.img_data.shape[0] * self.img_data.shape[1]
         self.Q_canvas.progressBar.setRange(0, total)
@@ -2843,6 +2847,10 @@ class PlotCanvas4D:
             origins_x, origins_y = worker.origins
             self.clear_diffraction_spots()
             q_height, q_width = self.Q_size
+            self.Q_canvas.canvas.center_probe = getattr(worker, "probe", None)
+            self.Q_canvas.canvas.center_probe_radius = getattr(
+                worker, "probe_radius", None
+            )
             self.Q_canvas.canvas.center_offsetx = origins_x - q_width // 2
             self.Q_canvas.canvas.center_offsety = origins_y - q_height // 2
             if self.Q_canvas.canvas.scan_position is None:

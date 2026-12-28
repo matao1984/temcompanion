@@ -582,54 +582,83 @@ Most functions are the same as those in the virtual image window, except for the
 
 The center of the diffraction patterns can be calibrated if the center spots are visible, e.g., no beam stop was used in the acquisition. Calibration finds the center (x, y) of the direct beam disk in every
 diffraction pattern. The result is stored as an offset from the pixel
-``(width // 2, height // 2)``. All the patterns are then shifted with their calibrated centers appear at the pixel center. Two methods are available in the dialog: **Template matching (default)** and **(Center of mass)**. The **Test** button runs the selected method on the current pattern, without
-plane fitting, and marks the detected center with a crosshair.
+``(width // 2, height // 2)``. The **Test** button runs only the rough CoM
+detection on the current pattern and marks its center with a crosshair. It does
+not perform template matching or plane fitting. The display is centered using
+integer-pixel shifts, while subpixel offsets are retained for spot finding and
+strain mapping.
 
-**Template matching** (default)
+Center calibration always uses a two-stage workflow:
 
-1. **Rough alignment.** One center of mass pass (steps 1-4 above) is run on
-   every pattern.
-2. **Averaged pattern.** Up to about 400 patterns, evenly spread over the scan,
-   are shifted by their rough centers (with subpixel interpolation) and averaged.
-3. **Template.** In the averaged pattern, the center disk is the connected area
-   inside the selection box size that is brighter than halfway between the
-   maximum and the background. Its center of mass and area give the disk position
-   and radius. A square with a half-width of about 1.4 times the radius, centered
-   on the disk, is cut out as the template. One template is used for the whole
-   scan.
-4. **Matching.** The template is moved over each pattern around its rough center,
-   within one disk radius (at least 4 pixels). At each position the zero-mean
-   normalized cross-correlation between the template and the pattern is
-   calculated, so that overall brightness and a constant background have no
-   effect.
-5. **Subpixel peak.** The correlation map is interpolated with cubic splines
-   around its highest value to locate the peak in steps of 0.01 pixel. This step
-   size is not the accuracy, which depends on the noise and the disk shape.
+1. **Rough centers.** A thresholded center of mass (CoM) is calculated in the
+   selected subregion for each pattern. The **Threshold** and optional Gaussian
+   filter control this initial detection.
+2. **Averaged probe.** All original, unfiltered patterns are aligned by
+   shifting each rough center to the pixel center using integer pixel shifts,
+   then averaged. Gaussian filtering, when enabled, is used to find the rough
+   centers but is not applied to the patterns before averaging.
+3. **Probe template.** A square region centered on the middle pixel of
+   the averaged pattern is examined. The calibration selection is square; its
+   side length caps the probe crop. The region is smoothed with
+   a Gaussian of sigma 0.7 pixel. Its 10th percentile is used as a background
+   estimate, and the threshold is halfway between that value and the maximum.
+   The pixels strictly above the threshold that are connected to the maximum
+   (including diagonal connections) define the disk region. The unweighted
+   center of those pixels gives the template center. If the region contains
+   $N$ pixels, its equivalent-circle radius is $r = \sqrt{N/\pi}$ pixels.
+   This is a threshold-based estimate, not necessarily the physical disk edge.
+   The 10th percentile is a heuristic and can be affected by the background and
+   selection size.
+   The raw probe is a square crop of the averaged pattern centered on the
+   estimated disk center using subpixel interpolation. Its half-width is
+   $\max(3, \lceil 3r \rceil + 1)$ pixels, reduced as needed so the probe is no
+   larger than the selected square. This raw probe and its estimated
+   radius are saved with the calibration for later sigmoid spot finding.
+
+   Optionally, select **Use synthetic probe** to replace the measured probe
+   with a circular logistic disk. Set **Radius** to **Auto** to use the
+   threshold-based estimate above, or enter a positive radius in diffraction
+   pixels. The selected square must be large enough for that radius. The
+   synthetic intensity at distance $d$ from the probe center is
+   $1/(1+\exp(4(d-r)/w))$, where the fixed edge width is $w=1$ pixel.
+   The synthetic probe and its chosen radius are saved instead of the measured
+   probe and reused for sigmoid spot finding. Ordinary intensity and edge spot
+   finding continue to use their existing measured templates.
+
+   **Use Sigmoid
+   kernel** modifies the probe by subtracting a normalized cosine-squared radial
+   profile. Its inner radius is $1.2r$ and its outer radius is $\min(3r, h)$,
+   where $h$ is the probe's half-width. If $h \leq 1.2r$, enlarge the center
+   calibration selection and calibrate again before using the sigmoid kernel.
+   **Match edge images**
+   instead uses the Gaussian gradient magnitude of the selected intensity
+   template, including the synthetic probe when selected.
+   These options are mutually exclusive. With neither selected, the template
+   uses intensity matching. **Apply Gaussian filter** smooths the search
+   patterns but does not smooth the sigmoid-modified template.
+4. **Refined centers.** The selected template is moved over each pattern in the
+   subregion centered on that pattern's rough CoM, within one disk radius (at
+   least 4 pixels). The highest local zero-mean normalized cross-correlation is
+   refined by cubic-spline interpolation to 0.01-pixel steps. This step size is
+   not the accuracy, which depends on noise and disk shape.
+5. **Stored offsets and display.** The refined centers are stored as
+   subpixel-precision offsets and used for spot finding and strain mapping. The
+   displayed diffraction pattern is centered using an integer-pixel shift.
 
 If template matching finds no clear correlation peak for a pattern, the center of
 mass result from the rough alignment is used for that pattern, and the status bar
-reports how many patterns did so. If the center of mass also finds nothing (no
-pixel above the threshold), the calibration stops with an error and no offsets
-are applied. Adjust the selection box or threshold and try again.
+reports how many patterns did so. If the initial CoM detects no center (no pixel
+above the threshold), calibration stops with an error and no offsets are applied.
+Adjust the selection box or threshold and try again.
 
 With **Apply Gaussian filter before center detection** (checked by default), the
-data is smoothed for both the rough alignment and the matching.
-**Match edge images** applies an edge filter (gradient magnitude) and matches the edges of the patterns and the template instead of their intensities. It can be tried for disks with strongly uneven
-intensity, and is off by default.
-
-**Center of mass**
-
-1. Crop the pattern to the selection box. If the data was calibrated before, the
-   box is first moved by the existing offset, rounded to whole pixels.
-2. Optionally smooth the cropped region with a Gaussian (sigma 1 pixel).
-3. Mark the pixels above `mean + threshold × standard deviation` of the cropped
-   region (default threshold 1.5).
-4. Convert the marked pixels to binary array and take the center of mass.
-5. With **Refine centers for two passes** (checked by default), repeat the steps
-   with the box centered on the first-pass center of each pattern.
-
-Center of mass is fast, but uneven intensity inside the disk changes which pixels pass the
-threshold and can bias the center.
+data is smoothed with sigma 1 pixel for both rough CoM detection and matching.
+The sigma 0.7 smoothing used to estimate the radius is applied independently of
+this option. **Use Sigmoid kernel** and **Match edge images** are unchecked by
+default. Edge matching uses Gaussian gradient magnitudes (sigma 1 pixel) of the
+template and each pattern. If Gaussian filtering is enabled, it is applied
+before the gradient filter. Edge matching and the Sigmoid kernel are mutually
+exclusive; selecting either clears the other.
 
 **Plane fitting**
 
@@ -720,15 +749,65 @@ Click **Test current pattern** to preview detected spots as yellow dots without
 changing saved results. Click **Find all** to analyze every scan position in the background. Yellow dots then show detected spots for the selected scan position; the overlay is hidden for a rectangular
 scan selection. Use **Analyze → Clear Diffraction Spots** to remove the results.
 
-Spot positions are refined by template matching. The template is the center disk of the
-pattern averaged over up to 400 scan positions (aligned first if the center is
-calibrated), cut out as a square about 1.4 times the disk radius (limited by the
-circle radius). The same template is used for all spots and scan positions, so
+Spot positions are refined by template matching. If center calibration saved a probe,
+the template is cut from that probe. Otherwise, it is cut from the center disk of the
+pattern averaged over all scan positions (aligned first if the center is calibrated).
+For intensity and edge matching, the square is about 1.4 times the disk radius,
+limited by the circle radius and the available probe size. The same template is used
+for all spots and scan positions, so
 the circles should be large enough to cover a disk, but not so large to exclude neighboring spots.
-The template is then matched within the circle using normalized cross-correlation, and the peak is located to a fraction of a pixel. A spot is reported as undetected if the correlation is below **Minimum correlation** (default 0.50; 1 is a perfect match).
+The selected template is matched within each fitting circle using normalized
+cross-correlation, and the peak is located to a fraction of a pixel. A spot is
+reported as undetected if the correlation is below **Minimum correlation**
+(default 0.50; 1 is a perfect match).
 
-The optional **Apply Gaussian filter** (sigma 1 pixel) and **Match edge images**
-options apply to the matching only. Both are off by default. These checks may reject noise peaks and isolated hot pixels. Adjust the minimum correlation and vector radius for the data, and inspect the results.
+The optional **Apply Gaussian filter** (sigma 1 pixel) smooths the matching
+images. **Use Sigmoid kernel**, unchecked by default for spot finding, modifies
+the spatial template before using the same local matching process:
+
+1. Use the raw probe and radius saved during center calibration. The probe is
+   bounded by the square calibration selection. Without a saved calibration
+   probe, estimate the center-disk radius $R$ using the threshold-based area
+   method described under **Calibrate center** and crop a square with half-width
+   $\max(3, \lceil 3R \rceil + 1)$ pixels. The Gaussian option does not smooth
+   this crop when constructing the kernel.
+2. Normalize the probe crop $P$ so that its pixels sum to one. No background
+   level is subtracted from the probe; the 10th percentile mentioned in the
+   radius-estimation method is used only to identify the disk for estimating
+   $R$.
+3. Generate a radial profile centered on the crop. Let $H$ be its half-width,
+   $R_{\mathrm{in}} = 1.2R$ and $R_{\mathrm{out}} = \min(3R, H)$. The probe
+   must be large enough that $R_{\mathrm{out}} > R_{\mathrm{in}}$; otherwise,
+   enlarge the center calibration selection and calibrate again. At distance
+   $r$ from its center, the profile is
+
+   $$
+   S(r) = \begin{cases}
+   1 & r \leq R_{\mathrm{in}}, \\
+   \cos^2\left(\frac{\pi}{2}\frac{r-R_{\mathrm{in}}}
+   {R_{\mathrm{out}}-R_{\mathrm{in}}}\right)
+     & R_{\mathrm{in}} < r < R_{\mathrm{out}}, \\
+   0 & r \geq R_{\mathrm{out}}.
+   \end{cases}
+   $$
+
+4. Normalize $S$ so its pixels also sum to one, then subtract it from $P$.
+   The resulting template sums to zero and typically has a negative region
+   around the disk.
+
+This modified template is matched within each fitting circle using the same
+local zero-mean normalized cross-correlation, subpixel peak refinement, and
+**Minimum correlation** cutoff as the ordinary intensity template. The cutoff
+uses the sigmoid-modified template itself, not a separate intensity template.
+This is an independent implementation inspired by py4DSTEM, not a call to the
+py4DSTEM library. Gaussian filtering smooths the diffraction pattern being
+searched, but not the sigmoid-modified template. Adjust the minimum correlation
+and vector radius for
+the data, and inspect the results. The strain reference uses the same spot settings.
+Alternatively, **Match edge images**, unchecked by default, matches the Gaussian
+gradient magnitudes of the center-disk template and each pattern. It cannot be
+combined with **Use Sigmoid kernel**; selecting either clears the other. The
+minimum correlation applies to the selected edge images.
 
 3. **Get Strain Map.** Drag or resize the rectangle on the virtual image to choose an unstrained
 reference region. The diffraction panel shows the average pattern of that

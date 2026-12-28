@@ -10,6 +10,7 @@ from scipy.ndimage import (
     shift,
     spline_filter,
 )
+from scipy.special import expit
 
 
 def generate_vector_pattern(
@@ -180,17 +181,6 @@ def match_position(
     return np.array([cx + peak[1] - reach, cy + peak[0] - reach]), score
 
 
-def sampled_aligned_mean(data, offsets_x, offsets_y, max_patterns=400):
-    """Average up to about ``max_patterns`` aligned patterns spread across the scan."""
-    step = max(1, int(np.ceil(np.sqrt(data.shape[0] * data.shape[1] / max_patterns))))
-    step_y, step_x = min(step, data.shape[0]), min(step, data.shape[1])
-    return subpixel_shifted_diffraction_mean(
-        data[step_y // 2 :: step_y, step_x // 2 :: step_x],
-        offsets_x[step_y // 2 :: step_y, step_x // 2 :: step_x],
-        offsets_y[step_y // 2 :: step_y, step_x // 2 :: step_x],
-    )
-
-
 def spot_template(
     mean_pattern,
     radius,
@@ -212,6 +202,55 @@ def spot_template(
     return make_template(mean_pattern, center, half, apply_gaussian, match_edges)
 
 
+def dipped_spot_template(mean_pattern, radius, calibrated, apply_gaussian=False):
+    """Build a cosine-dipped probe template for normalized cross-correlation."""
+    origin = (mean_pattern.shape[1] // 2, mean_pattern.shape[0] // 2)
+    found, disk_radius = disk_center(mean_pattern, origin, 2 * radius)
+    center = origin if calibrated else found
+    probe = _probe_crop(mean_pattern, center, disk_radius)
+    return sigmoid_probe_template(probe, disk_radius)
+
+
+def _probe_crop(mean_pattern, center, disk_radius, max_half=None):
+    half = max(3, int(np.ceil(3 * disk_radius)) + 1)
+    if max_half is not None:
+        if max_half < 1:
+            raise ValueError("The center selection is too small for a probe template.")
+        half = min(half, max_half)
+    if 2 * half + 1 > min(mean_pattern.shape):
+        raise ValueError(
+            "The estimated center disk is too large for the diffraction pattern."
+        )
+    return make_template(mean_pattern, center, half)
+
+
+def sigmoid_probe_template(probe, disk_radius):
+    """Apply the zero-sum sigmoid profile to a saved square probe crop."""
+    probe = np.asarray(probe, dtype=float)
+    if probe.ndim != 2 or probe.shape[0] != probe.shape[1] or probe.shape[0] % 2 != 1:
+        raise ValueError("The saved probe must be an odd-sized square.")
+    if not np.isfinite(disk_radius) or disk_radius <= 0:
+        raise ValueError("The estimated center-disk radius must be positive.")
+    if not probe.sum() > 0:
+        raise ValueError("The center disk template has no positive intensity.")
+    half = probe.shape[0] // 2
+    inner_radius = 1.2 * disk_radius
+    outer_radius = min(3 * disk_radius, half)
+    if outer_radius <= inner_radius:
+        raise ValueError(
+            "The saved probe is too small for the sigmoid taper. "
+            "Enlarge the center calibration selection and calibrate again."
+        )
+    axis = np.arange(-half, half + 1)
+    distance = np.hypot(axis[:, None], axis[None, :])
+    transition = np.clip(
+        (distance - inner_radius) / (outer_radius - inner_radius), 0, 1
+    )
+    taper = np.cos(np.pi * transition / 2) ** 2
+    kernel = probe / probe.sum() - taper / taper.sum()
+    return kernel
+
+
 def center_template(
     data,
     region,
@@ -220,39 +259,86 @@ def center_template(
     offsets_y=None,
     apply_gaussian=False,
     match_edges=False,
-    max_patterns=400,
+    use_sigmoid=False,
+    origins=None,
+    synthetic_probe=False,
+    synthetic_radius=None,
 ):
     """Template and search radius for center calibration.
 
-    A sample of patterns is roughly aligned with the thresholded CoM in
-    ``region`` and averaged.
+    All original patterns are roughly aligned with the thresholded CoM in
+    ``region`` and averaged without Gaussian filtering.
     """
-    step = max(1, int(np.ceil(np.sqrt(data.shape[0] * data.shape[1] / max_patterns))))
-    step_y, step_x = min(step, data.shape[0]), min(step, data.shape[1])
-    sample = (slice(step_y // 2, None, step_y), slice(step_x // 2, None, step_x))
-    patterns = data[sample]
-    origins_x, origins_y = get_origins(
-        patterns,
-        region,
-        threshold,
-        apply_gaussian=apply_gaussian,
-        offset_x=None if offsets_x is None else offsets_x[sample],
-        offset_y=None if offsets_y is None else offsets_y[sample],
-    )
+    if origins is None:
+        origins_x, origins_y = get_origins(
+            data,
+            region,
+            threshold,
+            apply_gaussian=apply_gaussian,
+            offset_x=offsets_x,
+            offset_y=offsets_y,
+        )
+    else:
+        origins_x = np.asarray(origins[0])
+        origins_y = np.asarray(origins[1])
     valid = np.isfinite(origins_x) & np.isfinite(origins_y)
     if not valid.any():
         raise ValueError("No center was detected. Adjust the selection or threshold.")
+    if not valid.all():
+        raise ValueError("Some diffraction patterns have no valid detected center.")
     height, width = data.shape[2:]
-    mean = subpixel_shifted_diffraction_mean(
-        patterns,
-        np.where(valid, origins_x - width // 2, 0),
-        np.where(valid, origins_y - height // 2, 0),
+    mean = shifted_diffraction_mean(
+        data,
+        origins_x - width // 2,
+        origins_y - height // 2,
     )
-    box_half = max(region[1] - region[0], region[3] - region[2]) / 2
-    center, radius = disk_center(mean, (width // 2, height // 2), box_half)
-    half = max(3, int(np.ceil(1.4 * radius)) + 1)
-    template = make_template(mean, center, half, apply_gaussian, match_edges)
-    return template, max(4.0, radius)
+    selection_half = (min(region[1] - region[0], region[3] - region[2]) - 1) // 2
+    if selection_half < 1:
+        raise ValueError("The center selection is too small for a probe template.")
+    center = (width // 2, height // 2)
+    if synthetic_probe and synthetic_radius is not None:
+        if not np.isfinite(synthetic_radius) or synthetic_radius <= 0:
+            raise ValueError("The synthetic probe radius must be positive.")
+        radius = synthetic_radius
+    else:
+        box_half = max(region[1] - region[0], region[3] - region[2]) / 2
+        center, radius = disk_center(mean, center, box_half)
+    if synthetic_probe:
+        if radius > selection_half:
+            raise ValueError(
+                "The synthetic probe radius exceeds the center selection. "
+                "Enlarge the selection or choose a smaller radius."
+            )
+        probe_half = min(max(3, int(np.ceil(3 * radius)) + 1), selection_half)
+        axis = np.arange(-probe_half, probe_half + 1, dtype=float)
+        distance = np.hypot(axis[:, None], axis[None, :])
+        probe = expit(-4 * (distance - radius))
+    else:
+        probe = _probe_crop(mean, center, radius, max_half=selection_half)
+    half = min(max(3, int(np.ceil(1.4 * radius)) + 1), selection_half)
+    if use_sigmoid:
+        if match_edges:
+            raise ValueError("Sigmoid and edge matching cannot be combined.")
+        template = sigmoid_probe_template(probe, radius)
+    elif synthetic_probe:
+        processed = _matching_image(probe, apply_gaussian, match_edges)
+        probe_half = probe.shape[0] // 2
+        template = processed[
+            probe_half - half : probe_half + half + 1,
+            probe_half - half : probe_half + half + 1,
+        ]
+    else:
+        template = make_template(mean, center, half, apply_gaussian, match_edges)
+    return template, max(4.0, radius), probe, radius
+
+
+def match_center_position(
+    pattern, template, start, search_radius, apply_gaussian=False, match_edges=False
+):
+    """Match a center using local normalized cross-correlation."""
+    return match_position(
+        pattern, template, start, search_radius, apply_gaussian, match_edges
+    )
 
 
 def match_origins(
@@ -277,7 +363,7 @@ def match_origins(
         for y, row in enumerate(np.asarray(batch), y0):
             for x, pattern in enumerate(row):
                 if np.isfinite(rough_x[y, x]) and np.isfinite(rough_y[y, x]):
-                    origins[:, y, x], _ = match_position(
+                    origins[:, y, x], _ = match_center_position(
                         pattern,
                         template,
                         (rough_x[y, x], rough_y[y, x]),
@@ -320,11 +406,12 @@ def find_diffraction_spots(
     min_correlation: float = 0.5,
     apply_gaussian: bool = False,
     match_edges: bool = False,
+    use_dipped: bool = False,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Find predicted spots by normalized template matching.
 
     ``vectors`` contains predicted (x, y) displacements from ``center``.
-    ``template`` comes from ``spot_template`` with the same filter settings.
+    ``template`` is the selected intensity, sigmoid-modified, or edge template.
     Return positions and correlation scores; positions are NaN for candidates
     outside the pattern, without a clear peak, or below ``min_correlation``.
     A zero score is rejected because normalized correlation is undefined for
@@ -346,6 +433,9 @@ def find_diffraction_spots(
 
     positions = np.full((len(vectors), 2), np.nan)
     scores = np.full(len(vectors), np.nan)
+    if use_dipped:
+        if match_edges:
+            raise ValueError("Sigmoid and edge matching cannot be combined.")
     height, width = pattern.shape
     for i, (cx, cy) in enumerate(vectors + center):
         if not (0 <= cx < width and 0 <= cy < height):
@@ -374,6 +464,7 @@ def find_diffraction_spots_batch(
     min_correlation=0.5,
     apply_gaussian=False,
     match_edges=False,
+    use_dipped=False,
 ):
     """Detect spots in a batch of patterns using the single-pattern algorithm."""
     positions = np.full((len(patterns), len(vectors), 2), np.nan)
@@ -388,6 +479,7 @@ def find_diffraction_spots_batch(
             min_correlation,
             apply_gaussian,
             match_edges,
+            use_dipped,
         )
     return positions, scores
 

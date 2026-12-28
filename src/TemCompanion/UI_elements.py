@@ -3676,6 +3676,15 @@ def _move_left_of_parent(dialog):
     dialog.move(x, y)
 
 
+def _exclusive_matching_options(sigmoid, edges):
+    sigmoid.toggled.connect(
+        lambda checked: edges.setChecked(False) if checked else None
+    )
+    edges.toggled.connect(
+        lambda checked: sigmoid.setChecked(False) if checked else None
+    )
+
+
 class FindDiffractionSpotsDialog(QDialog):
     test_requested = pyqtSignal()
     proceed_requested = pyqtSignal()
@@ -3716,14 +3725,27 @@ class FindDiffractionSpotsDialog(QDialog):
         self.gaussian_check = QCheckBox("Apply Gaussian filter before spot refinement")
         self.gaussian_check.setToolTip(
             "Smooth the data with a Gaussian (sigma = 1 pixel) before template matching."
+            "This may improve the detection on noisy data."
         )
         layout.addWidget(self.gaussian_check)
+
+        self.dipped_check = QCheckBox("Use Sigmoid kernel")
+        self.dipped_check.setToolTip(
+            "Subtracts a normalized cosine-squared radial profile from the center"
+            "disk template before cross-correlation. "
+            "This may improve the detection of weak and uneven spots."
+        )
+        layout.addWidget(self.dipped_check)
+
         self.edge_check = QCheckBox("Match edge images")
         self.edge_check.setToolTip(
-            "Match intensity gradients instead of intensities. "
-            "This can help if the disks have uneven intensity."
+            "Match Gaussian gradient magnitudes instead of intensities. "
+            "This may improve the detection of weak and uneven spots."
+            "Cannot be combined with the Sigmoid kernel."
         )
         layout.addWidget(self.edge_check)
+        _exclusive_matching_options(self.dipped_check, self.edge_check)
+
         buttons = QHBoxLayout()
         test = QPushButton("Test current pattern")
         test.clicked.connect(self.test_requested.emit)
@@ -3807,22 +3829,13 @@ class AlignDiffractionDialog(QDialog):
         layout = QVBoxLayout()
 
         help_text = QLabel(
-            "Drag the selection on the center spot to align the diffraction patterns. \n"
-            "The selection should include the center spots for all the patterns. \n"
-            "Resize the selection box to adjust the area used for alignment."
+            "Select the center spot. CoM finds rough centers, then template "
+            "matching refines them. Keep the selection square and cover the "
+            "center spots in all patterns; its size limits the saved probe."
         )
+        help_text.setWordWrap(True)
+        help_text.setMaximumWidth(420)
         layout.addWidget(help_text)
-
-        method_layout = QFormLayout()
-        self.method = QComboBox()
-        self.method.addItems(["Template matching", "Center of mass"])
-        self.method.setToolTip(
-            "Template matching: patterns are roughly aligned by center of mass, the\n"
-            "averaged center disk is used as a template to refine every center.\n"
-            "Center of mass: binary center of mass of the selected region only."
-        )
-        method_layout.addRow("Method:", self.method)
-        layout.addLayout(method_layout)
 
         self.batch_size_label = QLabel()
         layout.addWidget(self.batch_size_label)
@@ -3851,7 +3864,7 @@ class AlignDiffractionDialog(QDialog):
         self.threshold.setSingleStep(1)
         self.threshold.setValue(15)
         self.threshold.setToolTip(
-            "The threshold for center detection using center of mass. \n"
+            "The threshold for the rough center of mass detection. \n"
             "Higher values may ignore weaker pixels, while lower values may include noise."
         )
         self.threshold.valueChanged.connect(
@@ -3863,8 +3876,8 @@ class AlignDiffractionDialog(QDialog):
         self.gaussian_check = QCheckBox("Apply Gaussian filter before center detection")
         self.gaussian_check.setChecked(True)
         self.gaussian_check.setToolTip(
-            "Smooth each selected diffraction region with a Gaussian filter "
-            "(sigma = 1 pixel) before thresholding."
+            "Smooth the patterns with a Gaussian filter (sigma = 1 pixel) "
+            "before rough center detection and template matching."
         )
         layout.addWidget(self.gaussian_check)
 
@@ -3876,27 +3889,42 @@ class AlignDiffractionDialog(QDialog):
         )
         layout.addWidget(self.fit_plane_check)
 
-        self.refine_twice_check = QCheckBox("Refine centers for two passes")
-        self.refine_twice_check.setChecked(True)
-        self.refine_twice_check.setToolTip(
-            "Run a second detection with the box centered on the first-pass centers. "
-            "Plane fitting, if enabled, is applied after each pass."
+        synthetic_layout = QHBoxLayout()
+        self.synthetic_check = QCheckBox("Use synthetic probe")
+        self.synthetic_check.setToolTip(
+            "Use a synthetic logistic disk with a fixed one-pixel edge width."
         )
-        layout.addWidget(self.refine_twice_check)
+        synthetic_layout.addWidget(self.synthetic_check)
+        self.synthetic_radius = QDoubleSpinBox()
+        self.synthetic_radius.setRange(0, 10000)
+        self.synthetic_radius.setDecimals(2)
+        self.synthetic_radius.setSingleStep(0.5)
+        self.synthetic_radius.setSpecialValueText("Auto")
+        self.synthetic_radius.setSuffix(" px")
+        self.synthetic_radius.setToolTip(
+            "Auto estimates the radius from the averaged center disk. "
+            "Otherwise, enter a radius in diffraction pixels."
+        )
+        self.synthetic_radius.setEnabled(False)
+        self.synthetic_check.toggled.connect(self.synthetic_radius.setEnabled)
+        synthetic_layout.addWidget(QLabel("Radius:"))
+        synthetic_layout.addWidget(self.synthetic_radius)
+        layout.addLayout(synthetic_layout)
+
+        self.sigmoid_check = QCheckBox("Use Sigmoid kernel")
+        self.sigmoid_check.setToolTip(
+            "Locate centers by cross-correlation with a cosine-dipped "
+            "center-disk kernel."
+        )
+        layout.addWidget(self.sigmoid_check)
 
         self.edge_check = QCheckBox("Match edge images")
         self.edge_check.setToolTip(
-            "Match intensity gradients instead of intensities. "
-            "This can help if the center disk has uneven intensity."
+            "Match Gaussian gradient magnitudes instead of intensities. "
+            "Cannot be combined with the Sigmoid kernel."
         )
         layout.addWidget(self.edge_check)
-
-        def update_method(index):
-            self.edge_check.setEnabled(index == 0)
-            self.refine_twice_check.setEnabled(index == 1)
-
-        self.method.currentIndexChanged.connect(update_method)
-        update_method(self.method.currentIndex())
+        _exclusive_matching_options(self.sigmoid_check, self.edge_check)
 
         # self.shift_dp_check = QCheckBox("Shift diffraction data")
         # self.shift_dp_check.setChecked(False)
@@ -3908,7 +3936,9 @@ class AlignDiffractionDialog(QDialog):
         button_layout = QHBoxLayout()
 
         test_button = QPushButton("Test")
-        test_button.setToolTip("Test the alignment on the current diffraction pattern.")
+        test_button.setToolTip(
+            "Test rough center-of-mass detection on the current diffraction pattern."
+        )
         test_button.clicked.connect(self.test_alignment)
         button_layout.addWidget(test_button)
 
@@ -3933,10 +3963,15 @@ class AlignDiffractionDialog(QDialog):
         self.batch_size_value = self.batch_size.value()
         self.threshold_value = self.threshold.value() / 10
         self.fit_plane = self.fit_plane_check.isChecked()
-        self.refine_twice = self.refine_twice_check.isChecked()
         self.apply_gaussian = self.gaussian_check.isChecked()
-        self.use_template = self.method.currentIndex() == 0
+        self.use_sigmoid = self.sigmoid_check.isChecked()
         self.match_edges = self.edge_check.isChecked()
+        self.use_synthetic = self.synthetic_check.isChecked()
+        self.synthetic_radius_value = (
+            self.synthetic_radius.value()
+            if self.use_synthetic and self.synthetic_radius.value() > 0
+            else None
+        )
         # self.shift_dp = self.shift_dp_check.isChecked()
         self.accept()
 
@@ -3945,6 +3980,4 @@ class AlignDiffractionDialog(QDialog):
         self.parent().master_handle.test_diffraction_center(
             self.threshold_value,
             self.gaussian_check.isChecked(),
-            self.method.currentIndex() == 0,
-            self.edge_check.isChecked(),
         )

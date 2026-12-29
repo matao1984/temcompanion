@@ -1,10 +1,11 @@
 import os
 import threading
 import unittest
-from types import SimpleNamespace
+from types import MethodType, SimpleNamespace
 from unittest.mock import Mock, patch
 
 import numpy as np
+import pyqtgraph as pg
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
@@ -19,6 +20,7 @@ from TemCompanion.stem4d import (
     VirtualImageCanvas,
 )
 from TemCompanion.stem4d_functions import _get_origins_batch
+from TemCompanion.UI_elements import AlignDiffractionDialog
 
 
 class AlignmentReceiver(QWidget):
@@ -140,8 +142,13 @@ class AlignmentWorkerTest(unittest.TestCase):
             R_canvas=QWidget(),
             Q_center=(50, 40),
             R_size=(2, 2),
+            _toggle_alignment_probe_region=Mock(),
         )
-        dialog = SimpleNamespace(finished=SimpleNamespace(connect=Mock()), show=Mock())
+        dialog = SimpleNamespace(
+            finished=SimpleNamespace(connect=Mock()),
+            show=Mock(),
+            probe_region_check=SimpleNamespace(toggled=SimpleNamespace(connect=Mock())),
+        )
         with patch(
             "TemCompanion.stem4d.AlignDiffractionDialog", return_value=dialog
         ), patch("TemCompanion.stem4d._block_canvas_actions"), patch(
@@ -167,6 +174,115 @@ class AlignmentWorkerTest(unittest.TestCase):
         controller.update_rectangle_detector_virtualimg.assert_called_once()
         controller.update_point_detector_diffraction.assert_called_once()
 
+    def test_probe_region_selection_and_dialog_cleanup(self):
+        plot = pg.PlotWidget()
+        plot.show()
+        self.addCleanup(plot.close)
+        existing = pg.RectROI([0, 0], [1, 1])
+        plot.addItem(existing)
+        self.app.processEvents()
+        self.assertTrue(existing.isVisible())
+        q_canvas = QWidget()
+        self.addCleanup(q_canvas.close)
+        q_canvas.canvas = SimpleNamespace(selector=[object()])
+        q_canvas.crosshair = None
+        q_canvas.statusBar = SimpleNamespace(showMessage=Mock())
+        q_canvas.point_detector = Mock()
+        r_canvas = SimpleNamespace(
+            canvas=SimpleNamespace(selector=[existing], viewbox=plot.getViewBox()),
+            scale=2,
+            statusBar=SimpleNamespace(showMessage=Mock()),
+        )
+        controller = SimpleNamespace(
+            Q_canvas=q_canvas,
+            R_canvas=r_canvas,
+            R_size=(5, 8),
+            worker=None,
+            _alignment_worker=object(),
+            _alignment_probe_selector=None,
+            _alignment_hidden_selectors=[],
+            _alignment_crosshair=None,
+            _diffraction_refine_region=Mock(return_value=(4, 20, 4, 20)),
+            _start_alignment_worker=Mock(),
+        )
+        for name in ("_toggle_alignment_probe_region", "_alignment_probe_region"):
+            setattr(
+                controller, name, MethodType(getattr(PlotCanvas4D, name), controller)
+            )
+        q_canvas.master_handle = controller
+        dialog = AlignDiffractionDialog((5, 8), q_canvas)
+        self.addCleanup(dialog.close)
+        controller._alignment_dialog = dialog
+        dialog.probe_region_check.toggled.connect(
+            lambda checked: controller._toggle_alignment_probe_region(checked)
+        )
+        dialog.finished.connect(
+            lambda result: PlotCanvas4D._finish_diffraction_alignment(
+                controller, dialog, q_canvas.canvas.selector[0], result
+            )
+        )
+        dialog.probe_region_check.setChecked(True)
+        self.assertFalse(existing.isVisible())
+        dialog.synthetic_check.setChecked(True)
+        self.assertFalse(dialog.probe_region_check.isChecked())
+        self.assertIsNone(controller._alignment_probe_selector)
+        self.assertTrue(existing.isVisible())
+        dialog.probe_region_check.setChecked(True)
+        self.assertFalse(dialog.synthetic_check.isChecked())
+        roi = controller._alignment_probe_selector
+        roi.setPos((0, 0))
+        roi.setSize((0.2, 0.2))
+        with patch("TemCompanion.UI_elements.QMessageBox.warning") as warning:
+            dialog.handle_ok()
+        warning.assert_called_once()
+        controller._start_alignment_worker.assert_not_called()
+        roi.setPos((4, 2))
+        roi.setSize((4, 4))
+        self.assertEqual(
+            controller._alignment_probe_region(), (slice(1, 3), slice(2, 4))
+        )
+        dialog.handle_ok()
+        self.assertEqual(
+            controller._start_alignment_worker.call_args.args[-1],
+            (slice(1, 3), slice(2, 4)),
+        )
+        self.assertTrue(existing.isVisible())
+        self.assertIsNone(controller._alignment_probe_selector)
+
+    def test_probe_region_default_covers_single_pixel_scan(self):
+        plot = pg.PlotWidget()
+        self.addCleanup(plot.close)
+        controller = SimpleNamespace(
+            R_canvas=SimpleNamespace(
+                canvas=SimpleNamespace(selector=[], viewbox=plot.getViewBox()),
+                scale=3,
+                statusBar=SimpleNamespace(showMessage=Mock()),
+            ),
+            R_size=(1, 1),
+            _alignment_probe_selector=None,
+            _alignment_hidden_selectors=[],
+        )
+        PlotCanvas4D._toggle_alignment_probe_region(controller, True)
+        self.assertEqual(
+            PlotCanvas4D._alignment_probe_region(controller), (slice(0, 1), slice(0, 1))
+        )
+        PlotCanvas4D._toggle_alignment_probe_region(controller, False)
+
+    def test_cancel_calibration_cleans_up_probe_selection(self):
+        controller = self.make_controller()
+        selector = object()
+        controller.Q_canvas.canvas.selector = [selector]
+        controller.Q_canvas.crosshair = None
+        controller.Q_canvas.point_detector = Mock()
+        controller._toggle_alignment_probe_region = Mock()
+        controller._start_alignment_worker = Mock()
+        dialog = SimpleNamespace(deleteLater=Mock())
+        PlotCanvas4D._finish_diffraction_alignment(
+            controller, dialog, selector, QDialog.Rejected
+        )
+        controller._toggle_alignment_probe_region.assert_called_once_with(False)
+        controller._start_alignment_worker.assert_not_called()
+
     def test_synthetic_options_pass_from_dialog_to_worker(self):
         controller = self.make_controller()
         selector = object()
@@ -178,6 +294,7 @@ class AlignmentWorkerTest(unittest.TestCase):
         controller._alignment_worker = object()
         controller._diffraction_refine_region = Mock(return_value=(4, 20, 4, 20))
         controller._start_alignment_worker = Mock()
+        controller._toggle_alignment_probe_region = Mock()
         dialog = SimpleNamespace(
             threshold_value=1.5,
             batch_size_value=2,
@@ -187,13 +304,14 @@ class AlignmentWorkerTest(unittest.TestCase):
             match_edges=False,
             use_synthetic=True,
             synthetic_radius_value=2.5,
+            probe_region_check=SimpleNamespace(isChecked=Mock(return_value=False)),
             deleteLater=Mock(),
         )
         PlotCanvas4D._finish_diffraction_alignment(
             controller, dialog, selector, QDialog.Accepted
         )
         controller._start_alignment_worker.assert_called_once_with(
-            (4, 20, 4, 20), 1.5, 2, False, True, True, False, True, 2.5
+            (4, 20, 4, 20), 1.5, 2, False, True, True, False, True, 2.5, None
         )
 
         with patch("TemCompanion.stem4d.DiffractionAlignmentWorker") as worker:
@@ -209,7 +327,7 @@ class AlignmentWorkerTest(unittest.TestCase):
                 True,
                 2.5,
             )
-        self.assertEqual(worker.call_args.args[-2:], (True, 2.5))
+        self.assertEqual(worker.call_args.args[-3:], (True, 2.5, None))
         worker.return_value.start.assert_called_once()
 
     def test_display_uses_integer_shift_but_keeps_subpixel_offsets(self):

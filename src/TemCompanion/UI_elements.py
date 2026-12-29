@@ -3782,9 +3782,8 @@ class StrainReferenceDialog(QDialog):
         self.dp_rotation.setDecimals(2)
         self.dp_rotation.setSuffix("\u00b0")
         self.dp_rotation.setToolTip(
-            "Rotation from the scan coordinates to the diffraction pattern coordinates.\n"
-            "A positive angle means the scan x axis appears in the diffraction pattern\n"
-            "turned from +x (right) toward +y (down), i.e. clockwise on screen.\n"
+            "Rotation of the recorded diffraction pattern relative to the scan image.\n"
+            "Positive means the diffraction pattern is rotated counterclockwise from the scan image.\n"
             "The strain components are reported in the scan coordinates."
         )
         form.addRow("Diffraction pattern rotation:", self.dp_rotation)
@@ -3911,6 +3910,14 @@ class AlignDiffractionDialog(QDialog):
         synthetic_layout.addWidget(self.synthetic_radius)
         layout.addLayout(synthetic_layout)
 
+        self.probe_region_check = QCheckBox("Select a subregion for probe template")
+        self.probe_region_check.setToolTip(
+            "Average only the selected virtual-image region to build the probe; "
+            "calibrate centers across the entire scan."
+        )
+        layout.addWidget(self.probe_region_check)
+        _exclusive_matching_options(self.synthetic_check, self.probe_region_check)
+
         self.sigmoid_check = QCheckBox("Use Sigmoid kernel")
         self.sigmoid_check.setToolTip(
             "Locate centers by cross-correlation with a cosine-dipped "
@@ -3960,6 +3967,12 @@ class AlignDiffractionDialog(QDialog):
         _move_left_of_parent(self)
 
     def handle_ok(self):
+        if self.probe_region_check.isChecked():
+            try:
+                self.parent().master_handle._alignment_probe_region()
+            except ValueError as exc:
+                QMessageBox.warning(self, "Calibrate Center", str(exc))
+                return
         self.batch_size_value = self.batch_size.value()
         self.threshold_value = self.threshold.value() / 10
         self.fit_plane = self.fit_plane_check.isChecked()

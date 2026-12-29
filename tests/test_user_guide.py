@@ -69,7 +69,14 @@ class UserGuideTest(unittest.TestCase):
                     unrendered: Array.from(document.querySelectorAll('.arithmatex'))
                         .filter(element => !element.querySelector('mjx-container svg')).length,
                     errors: document.querySelectorAll('[data-mml-node="merror"]').length,
-                    reference: !!document.querySelector('#gpa-ref-1')
+                    reference: !!document.querySelector('#gpa-ref-1'),
+                    sigmoidSteps: Array.from(document.querySelectorAll('ol')).some(list => {
+                        const steps = Array.from(list.children);
+                        return steps.length === 4 &&
+                            steps[2].textContent.includes('Generate a radial profile') &&
+                            !!steps[2].querySelector('mjx-container[display="true"] svg') &&
+                            steps[3].textContent.includes('Normalize');
+                    })
                 })""",
                 checked,
             )
@@ -98,6 +105,7 @@ class UserGuideTest(unittest.TestCase):
         self.assertEqual(result["unrendered"], 0)
         self.assertEqual(result["errors"], 0)
         self.assertTrue(result["reference"])
+        self.assertTrue(result["sigmoidSteps"])
         self.assertEqual(interceptor.remote_urls, [])
         self.assertTrue(
             any(path.endswith("/physics.js") for path in interceptor.local_urls)

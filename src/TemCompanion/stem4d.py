@@ -221,6 +221,7 @@ class DiffractionAlignmentWorker(QThread):
         match_edges=False,
         synthetic_probe=False,
         synthetic_radius=None,
+        probe_region=None,
     ):
         super().__init__()
         self.data = data
@@ -235,6 +236,7 @@ class DiffractionAlignmentWorker(QThread):
         self.match_edges = match_edges
         self.synthetic_probe = synthetic_probe
         self.synthetic_radius = synthetic_radius
+        self.probe_region = probe_region
         self.origins = None
         self.probe = None
         self.probe_radius = None
@@ -270,6 +272,7 @@ class DiffractionAlignmentWorker(QThread):
                 origins=rough,
                 synthetic_probe=self.synthetic_probe,
                 synthetic_radius=self.synthetic_radius,
+                probe_region=self.probe_region,
             )
             matched = match_origins(
                 self.data,
@@ -1337,6 +1340,8 @@ class PlotCanvas4D:
         self.Q_canvas = DiffractionCanvas(self.img4d, master_handle=self, parent=parent)
         self.worker = None
         self._alignment_worker = None
+        self._alignment_probe_selector = None
+        self._alignment_hidden_selectors = []
         self._spot_worker = None
         self._spot_positions = None
         self._spot_scores = None
@@ -2674,11 +2679,63 @@ class PlotCanvas4D:
         self._alignment_dialog = dialog
         self._alignment_selector = selector
         self._alignment_crosshair = None
+        dialog.probe_region_check.toggled.connect(self._toggle_alignment_probe_region)
         _block_canvas_actions(self)
         dialog.finished.connect(
             lambda result: self._finish_diffraction_alignment(dialog, selector, result)
         )
         dialog.show()
+
+    def _toggle_alignment_probe_region(self, enabled):
+        frame = self.R_canvas.canvas
+        if not enabled:
+            selector = getattr(self, "_alignment_probe_selector", None)
+            if selector is not None:
+                frame.viewbox.removeItem(selector)
+                self._alignment_probe_selector = None
+                self.R_canvas.statusBar.showMessage("Ready")
+            for existing, visible in getattr(self, "_alignment_hidden_selectors", []):
+                existing.setVisible(visible)
+            self._alignment_hidden_selectors = []
+            return
+        self._alignment_hidden_selectors = [
+            (existing, existing.isVisible()) for existing in frame.selector
+        ]
+        for existing, _ in self._alignment_hidden_selectors:
+            existing.setVisible(False)
+        width = self.R_size[1] * self.R_canvas.scale
+        height = self.R_size[0] * self.R_canvas.scale
+        selection_width = max(self.R_canvas.scale, width * 0.5)
+        selection_height = max(self.R_canvas.scale, height * 0.5)
+        selector = pg.RectROI(
+            [(width - selection_width) * 0.5, (height - selection_height) * 0.5],
+            [selection_width, selection_height],
+            pen=pg.mkPen("yellow", width=3),
+            movable=True,
+            resizable=True,
+            sideScalers=True,
+            rotatable=False,
+            maxBounds=QRectF(0, 0, width, height),
+        )
+        frame.viewbox.addItem(selector)
+        self._alignment_probe_selector = selector
+        self.R_canvas.statusBar.showMessage("Select the probe template region.")
+
+    def _alignment_probe_region(self):
+        selector = self._alignment_probe_selector
+        if selector is None:
+            raise ValueError("Select a probe template region on the virtual image.")
+        start = selector.pos() / self.R_canvas.scale
+        end = (selector.pos() + selector.size()) / self.R_canvas.scale
+        region = (
+            slice(max(0, int(start.y())), min(self.R_size[0], int(end.y()))),
+            slice(max(0, int(start.x())), min(self.R_size[1], int(end.x()))),
+        )
+        if any(part.stop <= part.start for part in region):
+            raise ValueError(
+                "The probe region must contain at least one scan position."
+            )
+        return region
 
     def _diffraction_refine_region(self, selector):
         pos = selector.pos()
@@ -2732,6 +2789,14 @@ class PlotCanvas4D:
         _restore_canvas_actions(self)
         self._alignment_dialog = None
         self._alignment_selector = None
+        probe_region = None
+        probe_error = None
+        if result == QDialog.Accepted and dialog.probe_region_check.isChecked():
+            try:
+                probe_region = self._alignment_probe_region()
+            except ValueError as exc:
+                probe_error = str(exc)
+        self._toggle_alignment_probe_region(False)
         crosshair = getattr(self, "_alignment_crosshair", None)
         if crosshair is not None and self.Q_canvas.crosshair is crosshair:
             for line in crosshair:
@@ -2744,7 +2809,9 @@ class PlotCanvas4D:
             #         self.Q_canvas, "Calibrate Center",
             #         "Shifting diffraction data is not implemented. Disable this option to calibrate the view.",
             #     )
-            if self.worker is not None and self.worker.isRunning():
+            if probe_error is not None:
+                QMessageBox.warning(self.Q_canvas, "Calibrate Center", probe_error)
+            elif self.worker is not None and self.worker.isRunning():
                 QMessageBox.warning(
                     self.Q_canvas,
                     "Calibrate Center",
@@ -2773,6 +2840,7 @@ class PlotCanvas4D:
                         dialog.match_edges,
                         dialog.use_synthetic,
                         dialog.synthetic_radius_value,
+                        probe_region,
                     )
         if selector in self.Q_canvas.canvas.selector:
             self.Q_canvas.point_detector()
@@ -2791,6 +2859,7 @@ class PlotCanvas4D:
         match_edges=False,
         synthetic_probe=False,
         synthetic_radius=None,
+        probe_region=None,
     ):
         frame = self.Q_canvas.canvas
         offset_x = frame.center_offsetx
@@ -2816,6 +2885,7 @@ class PlotCanvas4D:
             match_edges,
             synthetic_probe,
             synthetic_radius,
+            probe_region,
         )
         total = self.img_data.shape[0] * self.img_data.shape[1]
         self.Q_canvas.progressBar.setRange(0, total)

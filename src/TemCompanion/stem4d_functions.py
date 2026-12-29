@@ -263,11 +263,12 @@ def center_template(
     origins=None,
     synthetic_probe=False,
     synthetic_radius=None,
+    probe_region=None,
 ):
     """Template and search radius for center calibration.
 
-    All original patterns are roughly aligned with the thresholded CoM in
-    ``region`` and averaged without Gaussian filtering.
+    Rough centers are found for all patterns; the aligned, unfiltered probe
+    average uses only ``probe_region`` when provided (scan row and column slices).
     """
     if origins is None:
         origins_x, origins_y = get_origins(
@@ -286,6 +287,16 @@ def center_template(
         raise ValueError("No center was detected. Adjust the selection or threshold.")
     if not valid.all():
         raise ValueError("Some diffraction patterns have no valid detected center.")
+    if probe_region is not None:
+        if synthetic_probe:
+            raise ValueError(
+                "A probe subregion cannot be combined with a synthetic probe."
+            )
+        data = data[probe_region]
+        origins_x = origins_x[probe_region]
+        origins_y = origins_y[probe_region]
+        if not data.shape[0] or not data.shape[1]:
+            raise ValueError("Select a non-empty probe subregion.")
     height, width = data.shape[2:]
     mean = shifted_diffraction_mean(
         data,
@@ -592,9 +603,9 @@ def calculate_strain_maps(
     (x, y) pixels with NaN for missing spots. Only spots found in both are used.
     ``centers`` (Ny, Nx, 2) and ``reference_center`` (2,) are the calibrated
     pattern centers in the same coordinates. ``dp_rotation`` is the angle in
-    degrees from scan to diffraction coordinates, defined by the matrix
-    ``[[cos, -sin], [sin, cos]]`` in (x, y); the strain is returned in scan
-    coordinates. With y pointing down, positive is clockwise on screen.
+    degrees by which the recorded diffraction pattern is rotated relative to
+    the scan image. With y pointing down, positive is counterclockwise on screen.
+    The strain is returned in scan coordinates.
 
     At each scan position, ``spot - center = M @ (ref - reference_center)`` is
     fitted by least squares, without a shift term. Diffraction spots are reciprocal vectors, so the real-space
@@ -634,7 +645,7 @@ def calculate_strain_maps(
     stretch = np.swapaxes(rotation, -1, -2) @ deformation
     phi = np.deg2rad(dp_rotation)
     coord_rotation = np.array([[np.cos(phi), -np.sin(phi)], [np.sin(phi), np.cos(phi)]])
-    stretch = coord_rotation.T @ stretch @ coord_rotation
+    stretch = coord_rotation @ stretch @ coord_rotation.T
     return (
         stretch[..., 0, 0] - 1,
         stretch[..., 1, 1] - 1,

@@ -380,6 +380,97 @@ def test_center_probe_averages_every_original_pattern(supply_origins, gaussian):
         assert detect.call_args.kwargs["apply_gaussian"] is gaussian
 
 
+@pytest.mark.parametrize("lazy", [False, True])
+@pytest.mark.parametrize("mode", ["intensity", "edge", "sigmoid"])
+def test_center_probe_averages_only_selected_scan_region(lazy, mode):
+    da = pytest.importorskip("dask.array")
+    image = 10 + 100 * disk(3, size=31)
+    data = np.tile(image, (3, 4, 1, 1))
+    data[1:, 1:3] *= 2
+    offsets_x = np.array([[0, 1, 0, -1], [1, -1, 1, 0], [0, 1, -1, 1]])
+    offsets_y = np.array([[1, 0, -1, 0], [0, 1, -1, 1], [-1, 0, 1, 0]])
+    for row, col in np.ndindex(3, 4):
+        data[row, col] = np.roll(
+            data[row, col], (offsets_y[row, col], offsets_x[row, col]), axis=(0, 1)
+        )
+    origins = (15.0 + offsets_x, 15.0 + offsets_y)
+    if lazy:
+        data = da.from_array(data, chunks=(1, 2, 31, 31))
+    with patch(
+        "TemCompanion.stem4d_functions.get_origins", return_value=origins
+    ) as detect:
+        template, _, probe, _ = center_template(
+            data,
+            (5, 26, 5, 26),
+            1.5,
+            match_edges=mode == "edge",
+            use_sigmoid=mode == "sigmoid",
+            probe_region=(slice(1, 3), slice(1, 3)),
+        )
+    assert detect.call_args.args[0] is data
+    expected = 2 * image
+    np.testing.assert_allclose(probe, make_template(expected, (15, 15), 10), atol=1e-10)
+    assert np.isfinite(template).all()
+
+
+@pytest.mark.parametrize("mode", ["intensity", "edge", "sigmoid"])
+def test_selected_probe_worker_calibrates_full_scan_and_saves_probe(mode):
+    app = QApplication.instance() or QApplication([])
+    image = 10 + 100 * disk(3, size=31)
+    data = np.tile(image, (3, 4, 1, 1))
+    data[1:, 1:3] *= 2
+    worker = DiffractionAlignmentWorker(
+        data,
+        (5, 26, 5, 26),
+        1.5,
+        2,
+        False,
+        use_sigmoid=mode == "sigmoid",
+        match_edges=mode == "edge",
+        probe_region=(slice(1, 3), slice(1, 3)),
+    )
+    worker.run()
+    assert worker.error is None
+    assert worker.origins[0].shape == (3, 4)
+    assert np.isfinite(worker.origins).all()
+    np.testing.assert_allclose(
+        worker.probe, make_template(2 * image, (15, 15), 10), atol=1e-10
+    )
+    frame = SimpleNamespace(
+        center_probe=worker.probe, center_probe_radius=worker.probe_radius
+    )
+    controller = SimpleNamespace(Q_canvas=SimpleNamespace(canvas=frame))
+    with patch("TemCompanion.stem4d.subpixel_shifted_diffraction_mean") as sampled_mean:
+        template = PlotCanvas4D._spot_template(
+            controller, 4, False, mode == "sigmoid", mode == "edge"
+        )
+    sampled_mean.assert_not_called()
+    assert np.isfinite(template).all()
+    assert app is not None
+
+
+def test_center_probe_region_rejects_empty_or_synthetic_selection():
+    data = np.tile(10 + 100 * disk(3, size=31), (2, 2, 1, 1))
+    origins = (np.full((2, 2), 15.0), np.full((2, 2), 15.0))
+    with pytest.raises(ValueError, match="non-empty probe subregion"):
+        center_template(
+            data,
+            (5, 26, 5, 26),
+            1.5,
+            origins=origins,
+            probe_region=(slice(0, 0), slice(0, 1)),
+        )
+    with pytest.raises(ValueError, match="cannot be combined"):
+        center_template(
+            data,
+            (5, 26, 5, 26),
+            1.5,
+            origins=origins,
+            synthetic_probe=True,
+            probe_region=(slice(0, 1), slice(0, 1)),
+        )
+
+
 def test_center_probe_averages_all_lazy_patterns():
     da = pytest.importorskip("dask.array")
     image = 10 + 100 * disk(2, size=15)
